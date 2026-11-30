@@ -181,7 +181,7 @@ class RMCloudClient:
 
         async with self._semaphore:
             resp = await self._request("PUT", url, headers=headers, content=data)
-            if resp.status_code not in (200, 201):
+            if not 200 <= resp.status_code < 300:  # the cloud answers 202 Accepted for blobs it already has
                 raise RMCloudError(
                     f"Failed to upload blob {blob_hash} ({filename}): status {resp.status_code} {resp.text}"
                 )
