@@ -110,6 +110,7 @@ class ConverterEngine:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._tasks: set[asyncio.Task[Any]] = set()
         self._cleanup_stale_outputs()
 
     def _cleanup_stale_outputs(self, max_age_hours: int = 24) -> None:
@@ -430,7 +431,9 @@ class ConverterEngine:
 
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(_run())
+            task = loop.create_task(_run())
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
         except RuntimeError:
             pass
         return job_id

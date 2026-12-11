@@ -7,6 +7,7 @@ import logging
 import re
 from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 
@@ -29,8 +30,26 @@ BOILERPLATE_PATTERNS = [
 class ArticleHTMLParser(HTMLParser):
     """Extracts clean article paragraphs and subheadings from web page HTML."""
 
+    _IGNORE_IMAGE_PATTERNS = (
+        "sprite",
+        "spacer",
+        "1x1",
+        "pixel",
+        "avatar",
+        "favicon",
+        "icon",
+        "logo",
+        "badge",
+        "button",
+        "tracking",
+        "doubleclick",
+        "analytics",
+    )
+
     def __init__(self) -> None:
         super().__init__()
+        self.meta_images: list[str] = []
+        self.images: list[str] = []
         self.skip_tags = {
             "script", "style", "nav", "header", "footer", "aside",
             "form", "noscript", "svg", "iframe", "button", "dialog"
@@ -42,9 +61,28 @@ class ArticleHTMLParser(HTMLParser):
         self.current_block_text: list[str] = []
         self.extracted_items: list[dict[str, str]] = []
 
+    def _is_candidate_image(self, src: str) -> bool:
+        low = src.strip().lower()
+        if not low or low.startswith("data:") or low.endswith(".svg") or ".svg?" in low:
+            return False
+        return not any(tok in low for tok in self._IGNORE_IMAGE_PATTERNS)
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_lower = tag.lower()
         attr_dict = {k.lower(): (v or "") for k, v in attrs}
+
+        if tag_lower == "meta":
+            prop = (attr_dict.get("property") or attr_dict.get("name") or "").lower()
+            if prop in ("og:image", "og:image:secure_url", "twitter:image", "twitter:image:src"):
+                content = attr_dict.get("content", "").strip()
+                if self._is_candidate_image(content) and content not in self.meta_images:
+                    self.meta_images.append(content)
+            return
+
+        if tag_lower == "img" and not self.current_skip_depth:
+            image = (attr_dict.get("data-src") or attr_dict.get("src") or "").strip()
+            if self._is_candidate_image(image) and image not in self.images:
+                self.images.append(image)
 
         # Check skip tags
         if tag_lower in self.skip_tags:
@@ -96,6 +134,21 @@ class ArticleHTMLParser(HTMLParser):
             self.current_block_text.append(data)
 
 
+def _merge_images(base_url: str, *lists: list[str]) -> list[str]:
+    """Resolve, deduplicate, and preserve priority order for candidate image URLs."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for imgs in lists:
+        for img in imgs:
+            if not img:
+                continue
+            resolved = urljoin(base_url, img.strip()) if base_url else img.strip()
+            if resolved.startswith(("http://", "https://")) and resolved not in seen:
+                seen.add(resolved)
+                out.append(resolved)
+    return out
+
+
 async def extract_article_content(
     client: httpx.AsyncClient,
     url: str,
@@ -104,10 +157,12 @@ async def extract_article_content(
     content_encoded: str = "",
     source: str = "",
     category: str = "General",
+    rss_images: list[str] | None = None,
 ) -> dict[str, Any]:
     """Extract full article text from a URL or content:encoded with fallback to summary."""
     clean_title = rss_title.strip() or "News Dispatch"
     clean_summary = " ".join(html.unescape(rss_summary).split()) if rss_summary else ""
+    fallback_imgs = list(rss_images or [])
 
     # 1. First check if content_encoded provides rich full text (> 180 words)
     if content_encoded and len(content_encoded.split()) > 180:
@@ -127,6 +182,7 @@ async def extract_article_content(
                     "word_count": total_words,
                     "paragraphs": paragraphs,
                     "is_full_text": True,
+                    "images": _merge_images(url, parser.meta_images, parser.images, fallback_imgs),
                 }
         except Exception as e:
             logger.debug("Error parsing content:encoded for %s: %s", url, e)
@@ -141,9 +197,9 @@ async def extract_article_content(
                 parser.feed(resp.text)
                 items = parser.extracted_items
 
-                # If enough content extracted (> 25 words total and at least 1 item)
+                # If enough content extracted (> 180 words total and at least 2 items)
                 total_words = sum(len(p["text"].split()) for p in items)
-                if total_words >= 25 and len(items) >= 1:
+                if total_words >= 180 and len(items) >= 2:
                     reading_time = max(1, round(total_words / 200))
                     return {
                         "title": clean_title,
@@ -154,6 +210,7 @@ async def extract_article_content(
                         "word_count": total_words,
                         "paragraphs": items,
                         "is_full_text": True,
+                        "images": _merge_images(url, parser.meta_images, parser.images, fallback_imgs),
                     }
         except Exception as e:
             logger.debug("Failed web article fetch for %s: %s", url, e)
@@ -174,4 +231,5 @@ async def extract_article_content(
             {"type": "note", "text": "[Brief dispatch from RSS summary]"}
         ],
         "is_full_text": False,
+        "images": _merge_images(url, fallback_imgs),
     }

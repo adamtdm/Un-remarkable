@@ -60,8 +60,11 @@ def cmd_sync(args: argparse.Namespace) -> None:
             on_doc_indexed=text_indexer.index_document,
         )
 
-        res = await engine.sync_once()
-        print(f"Sync result: {res}")
+        try:
+            res = await engine.sync_once()
+            print(f"Sync result: {res}")
+        finally:
+            await client.close()
 
     asyncio.run(_do_sync())
 
@@ -71,15 +74,52 @@ def cmd_mcp(args: argparse.Namespace) -> None:
     setup_logging("WARNING")
 
     async def _run_mcp() -> None:
+        from rmcompanion.editor.notebook_editor import NotebookEditor
+        from rmcompanion.intelligence.task_extractor import TaskExtractor
+        from rmcompanion.tasks.sync_service import TaskSyncService
+
         db = Database(settings=settings)
         blob_store = BlobStore(settings=settings)
+        auth = AuthManager(settings=settings)
+        client = RMCloudClient(auth=auth, settings=settings)
         exporter = Exporter(db=db, blob_store=blob_store, settings=settings)
         # No background loop here: the sync engine is only used to push MCP edits to the cloud.
-        sync_engine = SyncEngine(db=db, blob_store=blob_store, settings=settings, exporter=exporter)
-        server = create_mcp_server(
-            db=db, blob_store=blob_store, exporter=exporter, sync_engine=sync_engine, settings=settings
+        sync_engine = SyncEngine(
+            client=client,
+            db=db,
+            blob_store=blob_store,
+            auth=auth,
+            settings=settings,
+            exporter=exporter,
         )
-        await server.run_stdio_async()
+        task_extractor = TaskExtractor(db=db, blob_store=blob_store, exporter=exporter)
+        notebook_editor = NotebookEditor(db=db, blob_store=blob_store, task_extractor=task_extractor)
+        task_sync_service = TaskSyncService(
+            db=db,
+            editor=notebook_editor,
+            sync_engine=sync_engine,
+            task_extractor=task_extractor,
+            settings=settings,
+        )
+        sync_engine.task_sync_service = task_sync_service
+
+        server = create_mcp_server(
+            db=db,
+            blob_store=blob_store,
+            exporter=exporter,
+            sync_engine=sync_engine,
+            task_extractor=task_extractor,
+            notebook_editor=notebook_editor,
+            task_sync_service=task_sync_service,
+            settings=settings,
+        )
+        try:
+            await server.run_stdio_async()
+        finally:
+            # Drain until empty: a finished push calls trigger(), which spawns a follow-up sync.
+            while sync_engine._bg_tasks:
+                await asyncio.gather(*list(sync_engine._bg_tasks), return_exceptions=True)
+            await client.close()
 
     asyncio.run(_run_mcp())
 

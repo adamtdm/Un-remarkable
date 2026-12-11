@@ -26,14 +26,30 @@ class Settings(BaseSettings):
     sync_interval_seconds: int = 120
     max_concurrent_downloads: int = 6
 
-    # Security
-    app_password: str = ""
-    mcp_bearer_token: str = ""
+    task_engine: bool = True
 
     # Tasks notebook: set False when another app (e.g. Un-remarkable for Mac) maintains the
     # tablet's Tasks notebook, so the two don't overwrite each other. Can also be switched at runtime
     # from the Tasks view (stored in the database, which takes precedence).
     tasks_notebook_sync: bool = True
+
+    # External Task Sync credentials (optional env fallbacks; can also be configured in Settings)
+    todoist_api_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("RMC_TODOIST_API_TOKEN", "TODOIST_API_TOKEN"),
+    )
+    notion_api_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("RMC_NOTION_API_TOKEN", "NOTION_API_TOKEN"),
+    )
+    google_client_id: str = Field(
+        default="",
+        validation_alias=AliasChoices("RMC_GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_ID"),
+    )
+    google_client_secret: str = Field(
+        default="",
+        validation_alias=AliasChoices("RMC_GOOGLE_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET"),
+    )
 
     # Vision & OCR Settings
     gemini_api_key: str = Field(
@@ -60,7 +76,6 @@ class Settings(BaseSettings):
     # reMarkable Cloud endpoints (overrideable for tests or proxying)
     rm_auth_host: str = "https://webapp-prod.cloud.remarkable.engineering"
     rm_sync_host: str = "https://internal.cloud.remarkable.com"
-    rm_connect_host: str = "https://my.remarkable.com"
     rm_device_desc: str = "desktop-linux"
 
     @property

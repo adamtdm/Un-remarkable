@@ -31,6 +31,7 @@ class Exporter:
         self.settings = settings or get_settings()
         self.db = db or Database(settings=self.settings)
         self.blob_store = blob_store or BlobStore(settings=self.settings)
+        self.cache_dir: Path = self.settings.cache_dir
 
     def _page_images(self, files: dict[str, str], doc_id: str, page_id: str) -> dict[str, bytes]:
         """Pasted images stored in the page's folder, keyed by file name."""
@@ -45,7 +46,8 @@ class Exporter:
         prefix = "thumb_" if key.startswith("thumb_") else ("page_" if key.startswith("page_") else "")
         digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
         filename = f"{prefix}{digest}.{ext}"
-        return self.settings.cache_dir / filename
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        return self.cache_dir / filename
 
     def render_page_svg(
         self,
@@ -78,7 +80,7 @@ class Exporter:
         rm_blob_hash = files.get(rm_file_key, "")
 
         # Cache key based on actual content blob hashes, not mutable metadata doc_hash
-        cache_key = f"page_{doc_id}_{page_idx}_{page_id}_{redir}_{pdf_blob_hash}_{rm_blob_hash}_{'dark' if dark_mode else 'light'}_v5"
+        cache_key = f"page_{doc_id}_{page_idx}_{page_id}_{redir}_{pdf_blob_hash}_{rm_blob_hash}_{'dark' if dark_mode else 'light'}_v6"
         cache_file = self._get_cache_path(cache_key, "svg")
         if cache_file.is_file():
             return cache_file.read_text(encoding="utf-8")
@@ -283,6 +285,7 @@ class Exporter:
                         dark_mode=dark_mode,
                         include_background=True,
                         images=self._page_images(files, doc_id, page_id),
+                        clip_to_page=True,
                     )
                     with pymupdf.open(
                         stream=svg_content.encode("utf-8"), filetype="svg"
@@ -319,7 +322,7 @@ class Exporter:
         count = 0
         try:
             for pattern in ("thumb_*.png", "page_*.svg", "*.png", "*.svg"):
-                for p in self.settings.cache_dir.glob(pattern):
+                for p in self.cache_dir.glob(pattern):
                     try:
                         p.unlink()
                         count += 1

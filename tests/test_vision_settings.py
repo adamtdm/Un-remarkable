@@ -78,8 +78,11 @@ def test_models_fallback_includes_gemini_flash_lite_latest(tmp_path):
     app = create_app(settings=settings)
     client = TestClient(app)
 
-    # GET request without API key returns fallback containing gemini-flash-lite-latest
-    res = client.get("/api/settings/vision/models?provider=gemini")
+    # GET is rejected (prevents cross-site key exfiltration via <img src=...>)
+    assert client.get("/api/settings/vision/models?provider=gemini").status_code in (404, 405)
+
+    # POST request without API key returns fallback containing gemini-flash-lite-latest
+    res = client.post("/api/settings/vision/models", json={"provider": "gemini"})
     assert res.status_code == 200
     data = res.json()
     assert data["ok"] is True
@@ -161,7 +164,10 @@ def test_live_openai_and_ollama_discovery(tmp_path):
     mock_resp = httpx.Response(200, json=mock_ollama_tags, request=httpx.Request("GET", "http://localhost:11434"))
 
     with patch.object(httpx.AsyncClient, "get", new_callable=AsyncMock, return_value=mock_resp):
-        res = client.get("/api/settings/vision/models?provider=ollama&base_url=http://localhost:11434&force_refresh=true")
+        res = client.post(
+            "/api/settings/vision/models",
+            json={"provider": "ollama", "base_url": "http://localhost:11434", "force_refresh": True},
+        )
         assert res.status_code == 200
         data = res.json()
         assert data["ok"] is True

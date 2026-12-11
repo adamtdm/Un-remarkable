@@ -29,6 +29,7 @@ class DeliverySettings(BaseModel):
     news_weather_location: str = ""
     news_articles_per_feed: int = 2
     news_full_body: bool = True
+    news_include_images: bool = True
 
     # Crosswords & Puzzles
     puzzles_enabled: bool = False

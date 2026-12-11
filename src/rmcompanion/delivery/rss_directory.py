@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
+import ipaddress
 import logging
 import re
+import socket
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any
@@ -421,19 +424,102 @@ def search_popular_feeds(query: str = "", category: str = "All") -> list[dict[st
     return results
 
 
+_EMBEDS_IPV4 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("::/96"))  # NAT64, IPv4-compatible
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """is_global, but also judge the IPv4 address embedded in mapped/NAT64/6to4/Teredo IPv6 forms."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        embedded = ip.ipv4_mapped or ip.sixtofour or (ip.teredo[1] if ip.teredo else None)
+        if embedded is None and any(ip in net for net in _EMBEDS_IPV4):
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if embedded is not None and not embedded.is_global:
+            return False
+    return ip.is_global
+
+
+async def validate_public_http_url(raw_url: str) -> str:
+    """Validate that a URL uses http(s) and resolves exclusively to public global IPs (SSRF guard)."""
+    url = raw_url.strip()
+    if not url:
+        raise ValueError("URL cannot be empty")
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Only http and https URLs are allowed")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("URL must include a hostname")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("Local and private network hosts are not allowed")
+
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if not _is_public_ip(ip_literal):
+            raise ValueError("Private, loopback, or non-public IP addresses are not allowed")
+        return url
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Could not resolve host '{host}': {exc}") from exc
+
+    if not infos:
+        raise ValueError(f"Could not resolve host '{host}'")
+
+    for info in infos:
+        sockaddr = info[4]
+        addr_str = sockaddr[0].split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(addr_str)
+        if not _is_public_ip(ip_obj):
+            raise ValueError("Private, loopback, or non-public IP addresses are not allowed")
+
+    return url
+
+
+async def _safe_get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    max_redirects: int = 5,
+) -> tuple[httpx.Response, str]:
+    """Perform an HTTP GET while validating the initial URL and every redirect target."""
+    current = await validate_public_http_url(url)
+    for _ in range(max_redirects + 1):
+        resp = await client.get(current)
+        if resp.status_code in (301, 302, 303, 307, 308):
+            location = resp.headers.get("location")
+            if not location:
+                return resp, current
+            current = await validate_public_http_url(urllib.parse.urljoin(current, location))
+            continue
+        return resp, current
+    raise ValueError("Too many redirects")
+
+
 async def validate_feed(feed_url: str) -> dict[str, Any]:
     """Fetch and validate an RSS/Atom feed, extracting title and recent headlines."""
     url = feed_url.strip()
     if not url:
         return {"valid": False, "error": "URL cannot be empty"}
 
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
+    try:
+        url = await validate_public_http_url(url)
+    except ValueError as e:
+        return {"valid": False, "url": url, "error": str(e)}
 
     try:
         headers = {"User-Agent": RSS_USER_AGENT}
-        async with httpx.AsyncClient(timeout=7.0, headers=headers, follow_redirects=True) as client:
-            resp = await client.get(url)
+        async with httpx.AsyncClient(timeout=7.0, headers=headers, follow_redirects=False) as client:
+            resp, final_url = await _safe_get(client, url)
+            url = final_url
             if resp.status_code != 200:
                 return {
                     "valid": False,
@@ -503,21 +589,21 @@ async def discover_feed_url(target: str) -> list[dict[str, Any]]:
     if not url:
         return []
 
-    # If domain without scheme:
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
+    try:
+        url = await validate_public_http_url(url)
+    except ValueError as e:
+        logger.warning("Blocked unsafe RSS discovery target %s: %s", url, e)
+        return []
 
     discovered: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
 
     try:
         headers = {"User-Agent": RSS_USER_AGENT}
-        async with httpx.AsyncClient(timeout=7.0, headers=headers, follow_redirects=True) as client:
-            resp = await client.get(url)
-            try:
-                current_url = str(resp.url)
-            except (RuntimeError, AttributeError):
-                current_url = url
+        async with httpx.AsyncClient(timeout=7.0, headers=headers, follow_redirects=False) as client:
+            resp, current_url = await _safe_get(client, url)
+            if resp.status_code >= 400:
+                return []
 
             content_type = resp.headers.get("content-type", "").lower()
             content_start = resp.content[:1500].lower()
@@ -569,7 +655,7 @@ async def discover_feed_url(target: str) -> list[dict[str, Any]]:
                     if test_url in seen_urls:
                         continue
                     try:
-                        probe = await client.get(test_url)
+                        probe, probe_url = await _safe_get(client, test_url)
                         if probe.status_code == 200:
                             p_type = probe.headers.get("content-type", "").lower()
                             p_start = probe.content[:1000].lower()
@@ -578,9 +664,9 @@ async def discover_feed_url(target: str) -> list[dict[str, Any]]:
                                 or b"<rss" in p_start
                                 or b"<feed" in p_start
                             ):
-                                seen_urls.add(test_url)
+                                seen_urls.add(probe_url)
                                 discovered.append({
-                                    "url": test_url,
+                                    "url": probe_url,
                                     "title": "",
                                     "source": f"Standard path {path}",
                                 })

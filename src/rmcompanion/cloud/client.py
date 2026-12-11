@@ -55,12 +55,24 @@ class RMCloudClient:
         self.settings = settings or get_settings()
         self.auth = auth or AuthManager(self.settings)
         self._external_client = http_client
+        self._owned_client: httpx.AsyncClient | None = None
         self._semaphore = asyncio.Semaphore(self.settings.max_concurrent_downloads)
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._external_client is not None:
             return self._external_client
-        return httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0), follow_redirects=True)
+        if self._owned_client is None or self._owned_client.is_closed:
+            self._owned_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(180.0, connect=15.0),
+                follow_redirects=True,
+            )
+        return self._owned_client
+
+    async def close(self) -> None:
+        """Close the internally managed HTTP connection pool, if any."""
+        if self._owned_client is not None and not self._owned_client.is_closed:
+            await self._owned_client.aclose()
+        self._owned_client = None
 
     async def _request(
         self,
@@ -81,43 +93,39 @@ class RMCloudClient:
         client = await self._get_client()
         attempt = 0
         backoff = 1.0
-        try:
-            if "Authorization" not in req_headers:
-                user_token = await self.auth.get_valid_user_token(client)
+        if "Authorization" not in req_headers:
+            user_token = await self.auth.get_valid_user_token(client)
+            req_headers["Authorization"] = f"Bearer {user_token}"
+
+        while True:
+            attempt += 1
+            resp = await client.request(method, url, headers=req_headers, follow_redirects=True, **kwargs)
+
+            # Handle token expiry
+            if resp.status_code == 401 and retry_auth:
+                logger.info("Received 401 Unauthorized from %s. Refreshing user token...", url)
+                user_token = await self.auth.refresh_user_token(client)
                 req_headers["Authorization"] = f"Bearer {user_token}"
+                return await self._request(
+                    method, url, headers=req_headers, retry_auth=False, retries=retries, **kwargs
+                )
 
-            while True:
-                attempt += 1
-                resp = await client.request(method, url, headers=req_headers, follow_redirects=True, **kwargs)
+            # Handle rate limiting or server errors
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt <= retries:
+                logger.warning(
+                    "Cloud request %s %s returned status %d. Backing off %.1fs (attempt %d/%d)...",
+                    method,
+                    url,
+                    resp.status_code,
+                    backoff,
+                    attempt,
+                    retries,
+                )
+                await asyncio.sleep(backoff)
+                backoff *= 2.0
+                continue
 
-                # Handle token expiry
-                if resp.status_code == 401 and retry_auth:
-                    logger.info("Received 401 Unauthorized from %s. Refreshing user token...", url)
-                    user_token = await self.auth.refresh_user_token(client)
-                    req_headers["Authorization"] = f"Bearer {user_token}"
-                    return await self._request(
-                        method, url, headers=req_headers, retry_auth=False, retries=retries, **kwargs
-                    )
-
-                # Handle rate limiting or server errors
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt <= retries:
-                    logger.warning(
-                        "Cloud request %s %s returned status %d. Backing off %.1fs (attempt %d/%d)...",
-                        method,
-                        url,
-                        resp.status_code,
-                        backoff,
-                        attempt,
-                        retries,
-                    )
-                    await asyncio.sleep(backoff)
-                    backoff *= 2.0
-                    continue
-
-                return resp
-        finally:
-            if self._external_client is None:
-                await client.aclose()
+            return resp
 
     async def get_root(self) -> tuple[str, int, str]:
         """Fetch current root hash, generation, and schema version.
@@ -181,7 +189,7 @@ class RMCloudClient:
 
         async with self._semaphore:
             resp = await self._request("PUT", url, headers=headers, content=data)
-            if resp.status_code not in (200, 201):
+            if not 200 <= resp.status_code < 300:  # the cloud answers 202 Accepted for blobs it already has
                 raise RMCloudError(
                     f"Failed to upload blob {blob_hash} ({filename}): status {resp.status_code} {resp.text}"
                 )

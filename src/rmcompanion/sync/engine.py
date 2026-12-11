@@ -23,8 +23,22 @@ from rmcompanion.intelligence.task_extractor import TASKS_NOTEBOOK_STATE_KEY
 from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
 from rmcompanion.store.db import Database
+from rmcompanion.task_rules import GENERATED_TASK_TAG
 
 logger = logging.getLogger(__name__)
+
+
+def _cpage_sort_key(p: dict[str, Any]) -> str:
+    """cPages order by their fractional idx string (idx.value, or a bare value)."""
+    idx_val = p.get("idx", {})
+    return str(idx_val.get("value", "")) if isinstance(idx_val, dict) else str(idx_val)
+
+
+def _cpage_deleted(p: dict[str, Any]) -> bool:
+    deleted_val = p.get("deleted", {})
+    if isinstance(deleted_val, dict):
+        return bool(deleted_val.get("value", 0))
+    return bool(deleted_val) if isinstance(deleted_val, (int, bool)) else False
 
 
 class SyncEngine:
@@ -41,6 +55,7 @@ class SyncEngine:
         exporter: Exporter | None = None,
         delivery_manager: Any = None,
         on_pages_changed: Callable[[dict[str, list[int]]], Awaitable[None]] | None = None,
+        task_sync_service: Any = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.auth = auth or AuthManager(self.settings)
@@ -51,11 +66,13 @@ class SyncEngine:
         self.exporter = exporter or Exporter(db=self.db, blob_store=self.blob_store, settings=self.settings)
         self.delivery_manager = delivery_manager
         self.on_pages_changed = on_pages_changed
+        self.task_sync_service = task_sync_service
 
         self._task: asyncio.Task[None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._running = False
         self._sync_lock = asyncio.Lock()
+        self.demo_mode: bool = False
         self._progress: dict[str, Any] = {
             "is_syncing": False,
             "stage": "idle",
@@ -79,17 +96,21 @@ class SyncEngine:
     @property
     def status(self) -> dict[str, Any]:
         return {
-            "status": self.db.get_state("sync_status", "idle"),
+            "status": "idle" if self.demo_mode else self.db.get_state("sync_status", "idle"),
             "last_sync_time": float(self.db.get_state("last_sync_time", "0")),
             "last_generation": int(self.db.get_state("last_generation", "0")),
             "last_root_hash": self.db.get_state("last_root_hash", ""),
-            "last_error": self.db.get_state("sync_error", ""),
-            "is_authenticated": self.auth.tokens.is_authenticated,
+            "last_error": "" if self.demo_mode else self.db.get_state("sync_error", ""),
+            "is_authenticated": True if self.demo_mode else self.auth.tokens.is_authenticated,
+            "demo_mode": self.demo_mode,
             "progress": dict(self._progress),
         }
 
     async def sync_once(self) -> dict[str, Any]:
         """Perform a single sync cycle."""
+        if self.demo_mode:
+            return {"status": "demo", "demo_mode": True}
+
         if not self.auth.tokens.is_authenticated:
             self.db.set_state("sync_status", "unauthenticated")
             return {"status": "unauthenticated"}
@@ -97,6 +118,10 @@ class SyncEngine:
         if self._sync_lock.locked():
             logger.debug("Sync already in progress; skipping trigger")
             return {"status": "in_progress"}
+
+        changed_pages: dict[str, list[int]] = {}
+        first_sync = False
+        sync_result: dict[str, Any] | None = None
 
         async with self._sync_lock:
             self.db.set_state("sync_status", "syncing")
@@ -110,6 +135,7 @@ class SyncEngine:
             try:
                 root_hash, generation, schema_version = await self.client.get_root()
                 last_root = self.db.get_state("last_root_hash", "")
+                first_sync = not bool(last_root)
 
                 if root_hash == last_root:
                     logger.debug("Remote root hash unchanged (%s, gen %d)", root_hash, generation)
@@ -164,20 +190,26 @@ class SyncEngine:
                     updated_count += 1
                     self._progress["docs_updated"] = updated_count
 
+                # Mirror remote deletions: any previously cloud-synced doc absent from cloud root
+                # was emptied from tablet trash or removed remotely.
+                remote_ids = {doc_id for doc_id, _ in doc_tuples}
+                removed_ids = self.db.soft_delete_missing_cloud_docs(remote_ids)
+                if removed_ids:
+                    logger.info("Marked %d remotely deleted document(s) as deleted locally", len(removed_ids))
+
                 # Record overall snapshot
                 self.db.record_snapshot(root_hash, generation, schema_version, doc_tuples)
                 self.db.set_state("last_root_hash", root_hash)
                 self.db.set_state("last_generation", str(generation))
                 self.db.set_state("last_sync_time", str(time.time()))
+                if first_sync and not self.db.get_state("task_last_library_scan", ""):
+                    # Honor "no first-sync OCR" so scheduled task sync doesn't scan old history on boot.
+                    self.db.set_state("task_last_library_scan", str(time.time()))
                 self.db.set_state("sync_status", "idle")
                 self._progress["is_syncing"] = False
                 self._progress["stage"] = "idle"
                 self._progress["current_file"] = ""
                 self._progress["current_doc_name"] = ""
-
-                # Skipped on the first sync of a library: that would OCR every page ever written.
-                if changed_pages and last_root and self.on_pages_changed:
-                    self.spawn(self.on_pages_changed(changed_pages))
 
                 logger.info(
                     "Sync complete in %.2fs: %d documents in cloud, %d updated",
@@ -186,13 +218,14 @@ class SyncEngine:
                     updated_count,
                 )
 
-                return {
+                sync_result = {
                     "status": "idle",
                     "changed": True,
                     "generation": generation,
                     "root_hash": root_hash,
                     "total_docs": len(doc_tuples),
                     "updated_docs": updated_count,
+                    "removed_docs": len(removed_ids),
                     "duration_s": time.time() - start_time,
                 }
 
@@ -204,6 +237,13 @@ class SyncEngine:
                 self._progress["is_syncing"] = False
                 self._progress["stage"] = "error"
                 return {"status": "error", "error": str(e)}
+
+        # Run outside _sync_lock so task notebook pushes don't deadlock on _sync_lock.
+        # Skipped on the first sync of a library: that would OCR every page ever written.
+        if changed_pages and not first_sync and self.on_pages_changed:
+            await self.on_pages_changed(changed_pages)
+
+        return sync_result or {"status": "idle", "changed": False}
 
     async def _sync_document(self, doc_id: str, doc_hash: str, name_hint: str = "") -> list[int]:
         """Fetch index and all subfiles for a single document.
@@ -269,22 +309,15 @@ class SyncEngine:
         if isinstance(c_pages_raw, dict) and "pages" in c_pages_raw:
             # Modern firmware 3.0+ cPages format
             c_pages = c_pages_raw["pages"]
-            # Sort pages by idx.value if available
-            def _get_page_sort_key(p: dict[str, Any]) -> str:
-                idx_val = p.get("idx", {})
-                if isinstance(idx_val, dict):
-                    return str(idx_val.get("value", ""))
-                return str(idx_val)
+            generated = any(t.get("name") == GENERATED_TASK_TAG for t in content_data.get("tags", []) if isinstance(t, dict))
+            sorted_c_pages = sorted(c_pages, key=_cpage_sort_key)
+            for p in sorted_c_pages:
+                is_deleted = _cpage_deleted(p)
 
-            sorted_c_pages = sorted(c_pages, key=_get_page_sort_key)
-            for idx, p in enumerate(sorted_c_pages):
-                deleted_val = p.get("deleted", {})
-                is_deleted = False
-                if isinstance(deleted_val, dict):
-                    is_deleted = bool(deleted_val.get("value", 0))
-                elif isinstance(deleted_val, (int, bool)):
-                    is_deleted = bool(deleted_val)
-
+                # Tombstones remain in the immutable .content blob for device merges.
+                # Only visible generated pages have a reader index or task checkboxes.
+                if generated and is_deleted:
+                    continue
                 redir_val = p.get("redir", {})
                 redir_idx = -1
                 if isinstance(redir_val, dict):
@@ -293,7 +326,7 @@ class SyncEngine:
                     redir_idx = redir_val
 
                 pages.append({
-                    "page_idx": idx,
+                    "page_idx": len(pages),
                     "page_id": p.get("id", ""),
                     "deleted": is_deleted,
                     "redir": redir_idx,
@@ -347,12 +380,13 @@ class SyncEngine:
         self.db.set_document_tags(doc_id, tags)
 
         new_files = {f["file_id"]: f["blob_hash"] for f in files_meta}
-        changed_page_idxs = [
-            p["page_idx"] for p in pages
-            if not p["deleted"]
-            and (rm := new_files.get(f"{doc_id}/{p['page_id']}.rm"))
-            and rm != old_files.get(f"{doc_id}/{p['page_id']}.rm")
-        ]
+        old_page_ids = {p["page_idx"]: p["page_id"] for p in (old_doc or {}).get("pages", []) if not p["deleted"]}
+        new_page_ids = {p["page_idx"]: p["page_id"] for p in pages if not p["deleted"]}
+        changed_page_idxs = sorted(
+            idx for idx in old_page_ids.keys() | new_page_ids.keys()
+            if old_page_ids.get(idx) != new_page_ids.get(idx)
+            or new_files.get(f"{doc_id}/{new_page_ids.get(idx)}.rm") != old_files.get(f"{doc_id}/{old_page_ids.get(idx)}.rm")
+        )
 
         self._add_recent_activity({
             "timestamp": time.time(),
@@ -385,6 +419,8 @@ class SyncEngine:
         file_type: str = "pdf",
     ) -> dict[str, Any]:
         """Upload a PDF or EPUB document to reMarkable Cloud and trigger sync."""
+        if self.demo_mode:
+            return {"status": "demo", "demo_mode": True}
         if not self.auth.tokens.is_authenticated:
             return {"status": "unauthenticated"}
 
@@ -404,180 +440,246 @@ class SyncEngine:
 
     async def create_remote_folder(self, folder_id: str, name: str, parent_id: str = "") -> bool:
         """Create a collection folder on reMarkable Cloud and broadcast update."""
-        if not self.auth.tokens.is_authenticated:
+        if self.demo_mode or not self.auth.tokens.is_authenticated:
             return False
 
-        try:
-            now_ms = str(int(time.time() * 1000))
-            meta_dict = {
-                "createdTime": now_ms,
-                "lastModified": now_ms,
-                "new": True,
-                "parent": parent_id or "",
-                "pinned": False,
-                "source": "",
-                "type": "CollectionType",
-                "visibleName": name,
-            }
-            meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
-            meta_hash = hashlib.sha256(meta_bytes).hexdigest()
+        async with self._sync_lock:
+            try:
+                now_ms = str(int(time.time() * 1000))
+                meta_dict = {
+                    "createdTime": now_ms,
+                    "lastModified": now_ms,
+                    "new": True,
+                    "parent": parent_id or "",
+                    "pinned": False,
+                    "source": "",
+                    "type": "CollectionType",
+                    "visibleName": name,
+                }
+                meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
+                meta_hash = hashlib.sha256(meta_bytes).hexdigest()
 
-            meta_entry = Entry(
-                hash=meta_hash,
-                type="0",
-                doc_id=f"{folder_id}.metadata",
-                subfiles=0,
-                size=len(meta_bytes),
-            )
-            # Same v4 index format the cloud and tablet write, as in push_local_notebook.
-            doc_schema_bytes = format_index([meta_entry], schema="4", doc_id=folder_id).encode("utf-8")
-            folder_doc_hash = hashlib.sha256(doc_schema_bytes).hexdigest()
+                meta_entry = Entry(
+                    hash=meta_hash,
+                    type="0",
+                    doc_id=f"{folder_id}.metadata",
+                    subfiles=0,
+                    size=len(meta_bytes),
+                )
+                # Same v4 index format the cloud and tablet write, as in push_local_notebook.
+                doc_schema_bytes = format_index([meta_entry], schema="4", doc_id=folder_id).encode("utf-8")
+                folder_doc_hash = hashlib.sha256(doc_schema_bytes).hexdigest()
 
-            # 1. Upload metadata blob
-            await self.client.put_blob(meta_hash, meta_bytes, f"{folder_id}.metadata")
+                # 1. Upload metadata blob
+                await self.client.put_blob(meta_hash, meta_bytes, f"{folder_id}.metadata")
 
-            # 2. Upload docSchema blob
-            await self.client.put_blob(
-                folder_doc_hash,
-                doc_schema_bytes,
-                f"{folder_id}.docSchema",
-                content_type="text/plain; charset=UTF-8",
-            )
+                # 2. Upload docSchema blob
+                await self.client.put_blob(
+                    folder_doc_hash,
+                    doc_schema_bytes,
+                    f"{folder_id}.docSchema",
+                    content_type="text/plain; charset=UTF-8",
+                )
 
-            # 3. Add to cloud root index and broadcast
-            root_hash, gen, schema = await self.client.get_root()
-            entries, _, _ = await self.client.get_root_index(root_hash)
-            folder_entry = Entry(
-                hash=folder_doc_hash,
-                type="0",
-                doc_id=folder_id,
-                subfiles=1,
-                size=len(meta_bytes),
-            )
-            entries.append(folder_entry)
+                # 3. Add to cloud root index and broadcast
+                root_hash, gen, schema = await self.client.get_root()
+                entries, _, _ = await self.client.get_root_index(root_hash)
+                folder_entry = Entry(
+                    hash=folder_doc_hash,
+                    type="0",
+                    doc_id=folder_id,
+                    subfiles=1,
+                    size=len(meta_bytes),
+                )
+                entries.append(folder_entry)
 
-            new_root_bytes = format_index(entries, schema=schema).encode("utf-8")
-            new_root_hash = compute_root_hash(new_root_bytes)
-            await self.client.put_blob(
-                new_root_hash,
-                new_root_bytes,
-                "root.docSchema",
-                content_type="text/plain; charset=UTF-8",
-            )
+                new_root_bytes = format_index(entries, schema=schema, doc_id=".").encode("utf-8")
+                new_root_hash = compute_root_hash(new_root_bytes)
+                await self.client.put_blob(
+                    new_root_hash,
+                    new_root_bytes,
+                    "root.docSchema",
+                    content_type="text/plain; charset=UTF-8",
+                )
 
-            new_gen = await self.client.update_root(new_root_hash, gen, broadcast=True)
-            self.db.set_state("last_root_hash", new_root_hash)
-            self.db.set_state("last_generation", str(new_gen))
-            logger.info("Created folder %s (%s) on reMarkable Cloud", name, folder_id)
-            return True
-        except Exception as e:
-            logger.warning("Failed to create remote folder %s on cloud: %s", name, e)
-            return False
+                await self.client.update_root(new_root_hash, gen, broadcast=True)
+                # Don't record new_root_hash as synced: the next sync pulls it back so any
+                # concurrent tablet edits included in that root are never skipped.
+                self.trigger()
+                logger.info("Created folder %s (%s) on reMarkable Cloud", name, folder_id)
+                return True
+            except Exception as e:
+                logger.warning("Failed to create remote folder %s on cloud: %s", name, e)
+                return False
 
     async def move_remote_document(self, doc_id: str, new_parent_id: str = "") -> bool:
         """Update parent ID for a document or folder on reMarkable Cloud and broadcast."""
-        if not self.auth.tokens.is_authenticated:
-            return False
+        result = await self.move_remote_documents([(doc_id, new_parent_id)])
+        return bool(result.get("moved") or result.get("unchanged"))
 
-        try:
-            root_hash, gen, schema = await self.client.get_root()
-            entries, _, _ = await self.client.get_root_index(root_hash)
+    async def move_remote_documents(self, moves: list[tuple[str, str]]) -> dict[str, Any]:
+        """Batch-update parent IDs on reMarkable Cloud in a single atomic root commit.
 
-            doc_entry = next((e for e in entries if e.doc_id == doc_id), None)
-            if not doc_entry:
-                logger.debug("Document %s not found in cloud root; skipping remote move", doc_id)
-                return False
+        Accepts a list of ``(doc_id, new_parent_id)`` pairs, updates each document's
+        ``.metadata`` and ``.docSchema`` blobs with bounded concurrency, then commits
+        a single updated root index so bulk moves never collide on root generation.
+        """
+        if self.demo_mode or not self.auth.tokens.is_authenticated or not moves:
+            return {"moved": [], "unchanged": [], "skipped": [], "failed": []}
 
-            doc_entries, doc_schema_ver, _ = await self.client.get_doc_index(doc_entry.hash, doc_id)
-            meta_entry = next((e for e in doc_entries if e.doc_id.endswith(".metadata")), None)
-            if not meta_entry:
-                return False
+        # Deduplicate while preserving last requested destination per doc_id
+        deduped: dict[str, str] = {}
+        for doc_id, new_parent_id in moves:
+            if doc_id:
+                deduped[doc_id] = new_parent_id or ""
+        if not deduped:
+            return {"moved": [], "unchanged": [], "skipped": [], "failed": []}
 
-            # Download existing metadata blob
-            raw_meta = await self.client.get_blob(meta_entry.hash, meta_entry.doc_id)
-            meta_dict = json.loads(raw_meta.decode("utf-8"))
-            meta_dict["parent"] = new_parent_id or ""
-            meta_dict["lastModified"] = str(int(time.time() * 1000))
-            new_meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
-            new_meta_hash = hashlib.sha256(new_meta_bytes).hexdigest()
+        moved_ids: list[str] = []
+        unchanged_ids: list[str] = []
+        skipped_ids: list[str] = []
+        failed_ids: list[str] = []
 
-            # Upload updated metadata blob
-            await self.client.put_blob(new_meta_hash, new_meta_bytes, meta_entry.doc_id)
+        async with self._sync_lock:
+            try:
+                root_hash, gen, schema = await self.client.get_root()
+                entries, _, _ = await self.client.get_root_index(root_hash)
+                entries_by_id = {e.doc_id: e for e in entries}
 
-            # Recompute doc index
-            updated_doc_entries = [
-                Entry(hash=new_meta_hash, type=e.type, doc_id=e.doc_id, subfiles=e.subfiles, size=len(new_meta_bytes))
-                if e.doc_id == meta_entry.doc_id else e
-                for e in doc_entries
-            ]
-            doc_schema_bytes = format_index(updated_doc_entries, schema=doc_schema_ver, doc_id=doc_id).encode("utf-8")
-            if doc_schema_ver == "4":
-                new_doc_hash = hashlib.sha256(doc_schema_bytes).hexdigest()
-            else:
-                new_doc_hash = compute_doc_index_hash(updated_doc_entries)
+                semaphore = asyncio.Semaphore(max(1, self.settings.max_concurrent_downloads))
+                updated_entries_by_id: dict[str, Entry] = {}
 
-            await self.client.put_blob(
-                new_doc_hash,
-                doc_schema_bytes,
-                f"{doc_id}.docSchema",
-                content_type="text/plain; charset=UTF-8",
-            )
+                async def _update_one(doc_id: str, new_parent_id: str) -> None:
+                    doc_entry = entries_by_id.get(doc_id)
+                    if not doc_entry:
+                        logger.debug("Document %s not found in cloud root; skipping remote move", doc_id)
+                        skipped_ids.append(doc_id)
+                        return
 
-            # Update root index
-            total_doc_size = sum(e.size for e in updated_doc_entries)
-            updated_root_entries = [
-                Entry(hash=new_doc_hash, type=e.type, doc_id=e.doc_id, subfiles=len(updated_doc_entries), size=total_doc_size)
-                if e.doc_id == doc_id else e
-                for e in entries
-            ]
-            new_root_bytes = format_index(updated_root_entries, schema=schema, doc_id=".").encode("utf-8")
-            new_root_hash = compute_root_hash(new_root_bytes)
-            await self.client.put_blob(
-                new_root_hash,
-                new_root_bytes,
-                "root.docSchema",
-                content_type="text/plain; charset=UTF-8",
-            )
+                    async with semaphore:
+                        try:
+                            doc_entries, doc_schema_ver, _ = await self.client.get_doc_index(doc_entry.hash, doc_id)
+                            meta_entry = next((e for e in doc_entries if e.doc_id.endswith(".metadata")), None)
+                            if not meta_entry:
+                                skipped_ids.append(doc_id)
+                                return
 
-            new_gen = await self.client.update_root(new_root_hash, gen, broadcast=True)
-            self.db.set_state("last_root_hash", new_root_hash)
-            self.db.set_state("last_generation", str(new_gen))
-            logger.info("Moved document %s to parent '%s' on reMarkable Cloud", doc_id, new_parent_id)
-            return True
-        except Exception as e:
-            logger.warning("Failed to move remote document %s on cloud: %s", doc_id, e)
-            return False
+                            raw_meta = await self.client.get_blob(meta_entry.hash, meta_entry.doc_id)
+                            meta_dict = json.loads(raw_meta.decode("utf-8"))
+                            if (meta_dict.get("parent") or "") == new_parent_id:
+                                unchanged_ids.append(doc_id)
+                                return
+
+                            meta_dict["parent"] = new_parent_id
+                            meta_dict["lastModified"] = str(int(time.time() * 1000))
+                            new_meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
+                            new_meta_hash = hashlib.sha256(new_meta_bytes).hexdigest()
+
+                            await self.client.put_blob(new_meta_hash, new_meta_bytes, meta_entry.doc_id)
+
+                            updated_doc_entries = [
+                                Entry(
+                                    hash=new_meta_hash,
+                                    type=e.type,
+                                    doc_id=e.doc_id,
+                                    subfiles=e.subfiles,
+                                    size=len(new_meta_bytes),
+                                )
+                                if e.doc_id == meta_entry.doc_id
+                                else e
+                                for e in doc_entries
+                            ]
+                            doc_schema_bytes = format_index(
+                                updated_doc_entries, schema=doc_schema_ver, doc_id=doc_id
+                            ).encode("utf-8")
+                            if doc_schema_ver == "4":
+                                new_doc_hash = hashlib.sha256(doc_schema_bytes).hexdigest()
+                            else:
+                                new_doc_hash = compute_doc_index_hash(updated_doc_entries)
+
+                            await self.client.put_blob(
+                                new_doc_hash,
+                                doc_schema_bytes,
+                                f"{doc_id}.docSchema",
+                                content_type="text/plain; charset=UTF-8",
+                            )
+
+                            total_doc_size = sum(e.size for e in updated_doc_entries)
+                            updated_entries_by_id[doc_id] = Entry(
+                                hash=new_doc_hash,
+                                type=doc_entry.type,
+                                doc_id=doc_entry.doc_id,
+                                subfiles=len(updated_doc_entries),
+                                size=total_doc_size,
+                            )
+                            moved_ids.append(doc_id)
+                        except Exception as item_err:
+                            logger.warning("Failed to prepare remote move for %s: %s", doc_id, item_err)
+                            failed_ids.append(doc_id)
+
+                await asyncio.gather(*(_update_one(did, pid) for did, pid in deduped.items()))
+
+                if not updated_entries_by_id:
+                    return {"moved": moved_ids, "unchanged": unchanged_ids, "skipped": skipped_ids, "failed": failed_ids}
+
+                updated_root_entries = [
+                    updated_entries_by_id.get(e.doc_id, e)
+                    for e in entries
+                ]
+                new_root_bytes = format_index(updated_root_entries, schema=schema, doc_id=".").encode("utf-8")
+                new_root_hash = compute_root_hash(new_root_bytes)
+                await self.client.put_blob(
+                    new_root_hash,
+                    new_root_bytes,
+                    "root.docSchema",
+                    content_type="text/plain; charset=UTF-8",
+                )
+
+                await self.client.update_root(new_root_hash, gen, broadcast=True)
+                self.trigger()
+                logger.info("Moved %d document(s) on reMarkable Cloud in one root commit", len(moved_ids))
+                return {"moved": moved_ids, "unchanged": unchanged_ids, "skipped": skipped_ids, "failed": failed_ids}
+            except Exception as e:
+                logger.warning("Failed to move %d remote document(s) on cloud: %s", len(deduped), e)
+                return {"moved": [], "unchanged": unchanged_ids, "skipped": skipped_ids, "failed": list(deduped.keys())}
 
     async def delete_remote_document(self, doc_id: str) -> bool:
         """Remove document or folder from reMarkable Cloud root index and broadcast."""
-        if not self.auth.tokens.is_authenticated:
+        return await self.delete_remote_documents([doc_id])
+
+    async def delete_remote_documents(self, doc_ids: list[str]) -> bool:
+        """Remove one or more documents/folders from reMarkable Cloud root index in one commit."""
+        if self.demo_mode or not self.auth.tokens.is_authenticated:
             return False
-
-        try:
-            root_hash, gen, schema = await self.client.get_root()
-            entries, _, _ = await self.client.get_root_index(root_hash)
-
-            filtered = [e for e in entries if e.doc_id != doc_id]
-            if len(filtered) == len(entries):
-                return True
-
-            new_root_bytes = format_index(filtered, schema=schema).encode("utf-8")
-            new_root_hash = compute_root_hash(new_root_bytes)
-            await self.client.put_blob(
-                new_root_hash,
-                new_root_bytes,
-                "root.docSchema",
-                content_type="text/plain; charset=UTF-8",
-            )
-
-            new_gen = await self.client.update_root(new_root_hash, gen, broadcast=True)
-            self.db.set_state("last_root_hash", new_root_hash)
-            self.db.set_state("last_generation", str(new_gen))
-            logger.info("Deleted document %s from reMarkable Cloud", doc_id)
+        target_ids = {d for d in doc_ids if d}
+        if not target_ids:
             return True
-        except Exception as e:
-            logger.warning("Failed to delete remote document %s on cloud: %s", doc_id, e)
-            return False
+
+        async with self._sync_lock:
+            try:
+                root_hash, gen, schema = await self.client.get_root()
+                entries, _, _ = await self.client.get_root_index(root_hash)
+
+                filtered = [e for e in entries if e.doc_id not in target_ids]
+                if len(filtered) == len(entries):
+                    return True
+
+                new_root_bytes = format_index(filtered, schema=schema, doc_id=".").encode("utf-8")
+                new_root_hash = compute_root_hash(new_root_bytes)
+                await self.client.put_blob(
+                    new_root_hash,
+                    new_root_bytes,
+                    "root.docSchema",
+                    content_type="text/plain; charset=UTF-8",
+                )
+
+                await self.client.update_root(new_root_hash, gen, broadcast=True)
+                self.trigger()
+                logger.info("Deleted %d document(s) from reMarkable Cloud", len(entries) - len(filtered))
+                return True
+            except Exception as e:
+                logger.warning("Failed to delete remote document(s) %s on cloud: %s", sorted(target_ids), e)
+                return False
 
     def refresh_tasks_notebook(self, editor: Any, title: str | None = None) -> dict[str, Any]:
         """Rebuild the consolidated Tasks notebook and update it in the cloud. Call on the event loop.
@@ -587,7 +689,7 @@ class SyncEngine:
         """
         from rmcompanion.intelligence.task_extractor import tasks_notebook_sync_enabled
 
-        if not tasks_notebook_sync_enabled(self.db):
+        if not self.db.task_engine_enabled or not tasks_notebook_sync_enabled(self.db):
             return {"id": "", "skipped": True, "notebook_sync": False}
         if title is None:
             known = self.db.get_state(TASKS_NOTEBOOK_STATE_KEY, "")
@@ -602,166 +704,201 @@ class SyncEngine:
         Used for every notebook we create or edit (Tasks, Quick Notes, typed pages, Markdown
         imports) so the tablet keeps one document that updates in place.
         """
-        if not self.auth.tokens.is_authenticated:
+        if self.demo_mode or not self.auth.tokens.is_authenticated:
             return False
         doc = self.db.get_document(doc_id)
         if not doc:
             return False
 
-        try:
-            files = doc.get("files", [])
-            for f in files:
-                await self.client.put_blob(f["blob_hash"], self.blob_store.get(f["blob_hash"]), f["file_id"])
+        from rmcompanion.task_role import task_role_lock
 
-            file_entries = [
-                Entry(hash=f["blob_hash"], type="0", doc_id=f["file_id"], subfiles=0, size=f["size"]) for f in files
-            ]
-            doc_schema_bytes = format_index(file_entries, schema="4", doc_id=doc_id).encode("utf-8")
-            new_doc_hash = hashlib.sha256(doc_schema_bytes).hexdigest()
-            await self.client.put_blob(
-                new_doc_hash, doc_schema_bytes, f"{doc_id}.docSchema", content_type="text/plain; charset=UTF-8"
-            )
+        if any(t["tag"] == GENERATED_TASK_TAG and not t["page_id"] for t in doc.get("tags", [])):
+            with task_role_lock(self.db):
+                if not self.db.task_engine_enabled:
+                    return False
+                # A tablet can edit this notebook between our last pull and this print.
+                # Check the observed document version before replacing its root entry.
+                with self.db.connect() as conn:
+                    row = conn.execute("""
+                        SELECT sd.doc_hash FROM snapshot_docs sd JOIN snapshots s USING(root_hash)
+                        WHERE sd.doc_id=? ORDER BY s.generation DESC LIMIT 1
+                    """, (doc_id,)).fetchone()
+                known = {self.db.get_state(f"task_published_hash:{doc_id}")}
+                if row:
+                    known.add(row[0])
+                return await self._push_notebook(doc, known)
+        return await self._push_notebook(doc)
 
-            root_hash, gen, schema = await self.client.get_root()
-            entries, _, _ = await self.client.get_root_index(root_hash)
-            doc_entry = Entry(
-                hash=new_doc_hash,
-                type="0",
-                doc_id=doc_id,
-                subfiles=len(file_entries),
-                size=sum(e.size for e in file_entries),
-            )
-            entries = [e for e in entries if e.doc_id != doc_id] + [doc_entry]
-            new_root_bytes = format_index(entries, schema=schema, doc_id=".").encode("utf-8")
-            new_root_hash = compute_root_hash(new_root_bytes)
-            await self.client.put_blob(
-                new_root_hash, new_root_bytes, "root.docSchema", content_type="text/plain; charset=UTF-8"
-            )
-            await self.client.update_root(new_root_hash, gen, broadcast=True)
-            # Not recording the new root as synced: the next sync pulls it back, so the local
-            # record matches exactly what the cloud holds.
-            self.trigger()
-            logger.info("Pushed notebook %s (%s) to reMarkable Cloud", doc.get("visible_name"), doc_id)
-            return True
-        except Exception as e:
-            logger.warning("Failed to push notebook %s to cloud: %s", doc_id, e)
-            return False
+    async def _push_notebook(self, doc: dict[str, Any], known: set[str] | None = None) -> bool:
+        doc_id = doc["id"]
+        async with self._sync_lock:
+            try:
+                files = doc.get("files", [])
+                for f in files:
+                    await self.client.put_blob(f["blob_hash"], self.blob_store.get(f["blob_hash"]), f["file_id"])
+
+                file_entries = [
+                    Entry(hash=f["blob_hash"], type="0", doc_id=f["file_id"], subfiles=0, size=f["size"]) for f in files
+                ]
+                doc_schema_bytes = format_index(file_entries, schema="4", doc_id=doc_id).encode("utf-8")
+                new_doc_hash = hashlib.sha256(doc_schema_bytes).hexdigest()
+                await self.client.put_blob(
+                    new_doc_hash, doc_schema_bytes, f"{doc_id}.docSchema", content_type="text/plain; charset=UTF-8"
+                )
+
+                root_hash, gen, schema = await self.client.get_root()
+                entries, _, _ = await self.client.get_root_index(root_hash)
+                if known is not None:
+                    remote = next((e.hash for e in entries if e.doc_id == doc_id), None)
+                    if remote and remote != new_doc_hash and remote not in known:
+                        logger.info("Pulling newer tablet edits before publishing Tasks notebook %s", doc_id)
+                        self.trigger()
+                        return False
+                doc_entry = Entry(
+                    hash=new_doc_hash,
+                    type="0",
+                    doc_id=doc_id,
+                    subfiles=len(file_entries),
+                    size=sum(e.size for e in file_entries),
+                )
+                entries = [e for e in entries if e.doc_id != doc_id] + [doc_entry]
+                new_root_bytes = format_index(entries, schema=schema, doc_id=".").encode("utf-8")
+                new_root_hash = compute_root_hash(new_root_bytes)
+                await self.client.put_blob(
+                    new_root_hash, new_root_bytes, "root.docSchema", content_type="text/plain; charset=UTF-8"
+                )
+                await self.client.update_root(new_root_hash, gen, broadcast=True)
+                if known is not None:
+                    self.db.set_state(f"task_published_hash:{doc_id}", new_doc_hash)
+                # Not recording the new root as synced: the next sync pulls it back, so the local
+                # record matches exactly what the cloud holds.
+                self.trigger()
+                logger.info("Pushed notebook %s (%s) to reMarkable Cloud", doc.get("visible_name"), doc_id)
+                return True
+            except Exception as e:
+                logger.warning("Failed to push notebook %s to cloud: %s", doc_id, e)
+                return False
 
     async def update_remote_position(self, doc_id: str, page_idx: int) -> bool:
         """Update lastOpenedPage in cloud metadata and content blobs, then broadcast root update."""
-        if not self.auth.tokens.is_authenticated:
+        if self.demo_mode or not self.auth.tokens.is_authenticated:
             return False
 
-        try:
-            root_hash, gen, schema = await self.client.get_root()
-            entries, _, _ = await self.client.get_root_index(root_hash)
+        async with self._sync_lock:
+            try:
+                root_hash, gen, schema = await self.client.get_root()
+                entries, _, _ = await self.client.get_root_index(root_hash)
 
-            doc_entry = next((e for e in entries if e.doc_id == doc_id), None)
-            if not doc_entry:
-                logger.debug("Document %s not found in cloud root; skipping remote position update", doc_id)
-                return False
+                doc_entry = next((e for e in entries if e.doc_id == doc_id), None)
+                if not doc_entry:
+                    logger.debug("Document %s not found in cloud root; skipping remote position update", doc_id)
+                    return False
 
-            doc_entries, doc_schema_ver, _ = await self.client.get_doc_index(doc_entry.hash, doc_id)
-            meta_entry = next((e for e in doc_entries if e.doc_id.endswith(".metadata")), None)
-            if not meta_entry:
-                return False
+                doc_entries, doc_schema_ver, _ = await self.client.get_doc_index(doc_entry.hash, doc_id)
+                meta_entry = next((e for e in doc_entries if e.doc_id.endswith(".metadata")), None)
+                if not meta_entry:
+                    return False
 
-            content_entry = next((e for e in doc_entries if e.doc_id.endswith(".content")), None)
+                content_entry = next((e for e in doc_entries if e.doc_id.endswith(".content")), None)
 
-            now_ms = str(int(time.time() * 1000))
-            new_meta_hash = None
-            new_meta_bytes = None
-            new_content_hash = None
-            new_content_bytes = None
+                now_ms = str(int(time.time() * 1000))
+                new_meta_hash = None
+                new_meta_bytes = None
+                new_content_hash = None
+                new_content_bytes = None
 
-            # 1. Update metadata
-            raw_meta = await self.client.get_blob(meta_entry.hash, meta_entry.doc_id)
-            meta_dict = json.loads(raw_meta.decode("utf-8"))
-            meta_dict["lastOpenedPage"] = page_idx
-            meta_dict["lastOpened"] = now_ms
-            new_meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
-            new_meta_hash = hashlib.sha256(new_meta_bytes).hexdigest()
+                # 1. Update metadata
+                raw_meta = await self.client.get_blob(meta_entry.hash, meta_entry.doc_id)
+                meta_dict = json.loads(raw_meta.decode("utf-8"))
+                meta_dict["lastOpenedPage"] = page_idx
+                meta_dict["lastOpened"] = now_ms
+                new_meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
+                new_meta_hash = hashlib.sha256(new_meta_bytes).hexdigest()
 
-            await self.client.put_blob(new_meta_hash, new_meta_bytes, meta_entry.doc_id)
+                await self.client.put_blob(new_meta_hash, new_meta_bytes, meta_entry.doc_id)
 
-            # 2. Update content if present
-            if content_entry:
-                try:
-                    raw_content = await self.client.get_blob(content_entry.hash, content_entry.doc_id)
-                    content_dict = json.loads(raw_content.decode("utf-8"))
-                    page_id = ""
-                    if "cPages" in content_dict and isinstance(content_dict["cPages"], dict):
-                        c_pages = content_dict["cPages"].get("pages", [])
-                        if 0 <= page_idx < len(c_pages):
-                            cp = c_pages[page_idx]
-                            page_id = cp.get("id", "") if isinstance(cp, dict) else str(cp)
-                    elif "pages" in content_dict and isinstance(content_dict["pages"], list):
-                        if 0 <= page_idx < len(content_dict["pages"]):
-                            page_id = str(content_dict["pages"][page_idx])
+                # 2. Update content if present
+                if content_entry:
+                    try:
+                        raw_content = await self.client.get_blob(content_entry.hash, content_entry.doc_id)
+                        content_dict = json.loads(raw_content.decode("utf-8"))
+                        page_id = ""
+                        if "cPages" in content_dict and isinstance(content_dict["cPages"], dict):
+                            raw_c_pages = content_dict["cPages"].get("pages", [])
+                            # Same order as _sync_document; lastOpenedPage counts visible pages only.
+                            active_c_pages = sorted(
+                                (cp for cp in raw_c_pages if isinstance(cp, dict) and not _cpage_deleted(cp)),
+                                key=_cpage_sort_key,
+                            )
+                            if 0 <= page_idx < len(active_c_pages):
+                                cp = active_c_pages[page_idx]
+                                page_id = cp.get("id", "")
+                        elif "pages" in content_dict and isinstance(content_dict["pages"], list):
+                            if 0 <= page_idx < len(content_dict["pages"]):
+                                page_id = str(content_dict["pages"][page_idx])
 
-                    if "cPages" in content_dict and isinstance(content_dict["cPages"], dict) and page_id:
-                        if "lastOpened" not in content_dict["cPages"] or not isinstance(content_dict["cPages"]["lastOpened"], dict):
-                            content_dict["cPages"]["lastOpened"] = {}
-                        content_dict["cPages"]["lastOpened"]["value"] = page_id
-                        content_dict["cPages"]["lastOpened"]["timestamp"] = f"1:{page_idx + 1}"
+                        if "cPages" in content_dict and isinstance(content_dict["cPages"], dict) and page_id:
+                            if "lastOpened" not in content_dict["cPages"] or not isinstance(content_dict["cPages"]["lastOpened"], dict):
+                                content_dict["cPages"]["lastOpened"] = {}
+                            content_dict["cPages"]["lastOpened"]["value"] = page_id
+                            content_dict["cPages"]["lastOpened"]["timestamp"] = f"1:{page_idx + 1}"
 
-                        new_content_bytes = json.dumps(content_dict, indent=2).encode("utf-8")
-                        new_content_hash = hashlib.sha256(new_content_bytes).hexdigest()
-                        await self.client.put_blob(new_content_hash, new_content_bytes, content_entry.doc_id)
-                except Exception as ex:
-                    logger.debug("Failed updating remote .content blob for %s: %s", doc_id, ex)
+                            new_content_bytes = json.dumps(content_dict, indent=2).encode("utf-8")
+                            new_content_hash = hashlib.sha256(new_content_bytes).hexdigest()
+                            await self.client.put_blob(new_content_hash, new_content_bytes, content_entry.doc_id)
+                    except Exception as ex:
+                        logger.debug("Failed updating remote .content blob for %s: %s", doc_id, ex)
 
-            # 3. Update doc index
-            updated_doc_entries = []
-            for e in doc_entries:
-                if e.doc_id == meta_entry.doc_id and new_meta_hash and new_meta_bytes:
-                    updated_doc_entries.append(
-                        Entry(hash=new_meta_hash, type=e.type, doc_id=e.doc_id, subfiles=e.subfiles, size=len(new_meta_bytes))
-                    )
-                elif content_entry and e.doc_id == content_entry.doc_id and new_content_hash and new_content_bytes:
-                    updated_doc_entries.append(
-                        Entry(hash=new_content_hash, type=e.type, doc_id=e.doc_id, subfiles=e.subfiles, size=len(new_content_bytes))
-                    )
+                # 3. Update doc index
+                updated_doc_entries = []
+                for e in doc_entries:
+                    if e.doc_id == meta_entry.doc_id and new_meta_hash and new_meta_bytes:
+                        updated_doc_entries.append(
+                            Entry(hash=new_meta_hash, type=e.type, doc_id=e.doc_id, subfiles=e.subfiles, size=len(new_meta_bytes))
+                        )
+                    elif content_entry and e.doc_id == content_entry.doc_id and new_content_hash and new_content_bytes:
+                        updated_doc_entries.append(
+                            Entry(hash=new_content_hash, type=e.type, doc_id=e.doc_id, subfiles=e.subfiles, size=len(new_content_bytes))
+                        )
+                    else:
+                        updated_doc_entries.append(e)
+
+                doc_schema_bytes = format_index(updated_doc_entries, schema=doc_schema_ver, doc_id=doc_id).encode("utf-8")
+                if doc_schema_ver == "4":
+                    new_doc_hash = hashlib.sha256(doc_schema_bytes).hexdigest()
                 else:
-                    updated_doc_entries.append(e)
+                    new_doc_hash = compute_doc_index_hash(updated_doc_entries)
 
-            doc_schema_bytes = format_index(updated_doc_entries, schema=doc_schema_ver, doc_id=doc_id).encode("utf-8")
-            if doc_schema_ver == "4":
-                new_doc_hash = hashlib.sha256(doc_schema_bytes).hexdigest()
-            else:
-                new_doc_hash = compute_doc_index_hash(updated_doc_entries)
+                await self.client.put_blob(
+                    new_doc_hash,
+                    doc_schema_bytes,
+                    f"{doc_id}.docSchema",
+                    content_type="text/plain; charset=UTF-8",
+                )
 
-            await self.client.put_blob(
-                new_doc_hash,
-                doc_schema_bytes,
-                f"{doc_id}.docSchema",
-                content_type="text/plain; charset=UTF-8",
-            )
+                # 4. Update root index
+                total_doc_size = sum(e.size for e in updated_doc_entries)
+                updated_root_entries = [
+                    Entry(hash=new_doc_hash, type=e.type, doc_id=e.doc_id, subfiles=len(updated_doc_entries), size=total_doc_size)
+                    if e.doc_id == doc_id else e
+                    for e in entries
+                ]
+                new_root_bytes = format_index(updated_root_entries, schema=schema, doc_id=".").encode("utf-8")
+                new_root_hash = compute_root_hash(new_root_bytes)
+                await self.client.put_blob(
+                    new_root_hash,
+                    new_root_bytes,
+                    "root.docSchema",
+                    content_type="text/plain; charset=UTF-8",
+                )
 
-            # 4. Update root index
-            total_doc_size = sum(e.size for e in updated_doc_entries)
-            updated_root_entries = [
-                Entry(hash=new_doc_hash, type=e.type, doc_id=e.doc_id, subfiles=len(updated_doc_entries), size=total_doc_size)
-                if e.doc_id == doc_id else e
-                for e in entries
-            ]
-            new_root_bytes = format_index(updated_root_entries, schema=schema, doc_id=".").encode("utf-8")
-            new_root_hash = compute_root_hash(new_root_bytes)
-            await self.client.put_blob(
-                new_root_hash,
-                new_root_bytes,
-                "root.docSchema",
-                content_type="text/plain; charset=UTF-8",
-            )
-
-            new_gen = await self.client.update_root(new_root_hash, gen, broadcast=True)
-            self.db.set_state("last_root_hash", new_root_hash)
-            self.db.set_state("last_generation", str(new_gen))
-            logger.info("Updated reading position for doc %s to page %d on reMarkable Cloud", doc_id, page_idx)
-            return True
-        except Exception as e:
-            logger.warning("Failed to update remote position for doc %s on cloud: %s", doc_id, e)
-            return False
+                await self.client.update_root(new_root_hash, gen, broadcast=True)
+                self.trigger()
+                logger.info("Updated reading position for doc %s to page %d on reMarkable Cloud", doc_id, page_idx)
+                return True
+            except Exception as e:
+                logger.warning("Failed to update remote position for doc %s on cloud: %s", doc_id, e)
+                return False
 
     def start_background_loop(self) -> None:
         """Start recurring background sync task."""
@@ -776,12 +913,18 @@ class SyncEngine:
             )
             while self._running:
                 try:
-                    await self.sync_once()
-                    if self.delivery_manager:
-                        try:
-                            await self.delivery_manager.check_scheduled_delivery()
-                        except Exception as de:
-                            logger.error("Error checking scheduled delivery: %s", de)
+                    if not self.demo_mode:
+                        await self.sync_once()
+                        if self.delivery_manager:
+                            try:
+                                await self.delivery_manager.check_scheduled_delivery()
+                            except Exception as de:
+                                logger.error("Error checking scheduled delivery: %s", de)
+                        if self.task_sync_service:
+                            try:
+                                await self.task_sync_service.check_scheduled_sync()
+                            except Exception as te:
+                                logger.error("Error checking scheduled external task sync: %s", te)
                 except Exception as e:
                     logger.error("Unexpected error in background sync loop: %s", e)
                 await asyncio.sleep(self.settings.sync_interval_seconds)
@@ -790,6 +933,8 @@ class SyncEngine:
 
     def trigger(self) -> None:
         """Trigger an immediate background sync pass if not already syncing."""
+        if self.demo_mode:
+            return
         if not self._progress.get("is_syncing", False):
             self.spawn(self.sync_once())
 
@@ -799,7 +944,7 @@ class SyncEngine:
         Keeps a reference to the task: asyncio only holds weak ones, so an
         unreferenced task can be garbage collected mid-run and the push lost.
         """
-        if not self.auth.tokens.is_authenticated:
+        if self.demo_mode or not self.auth.tokens.is_authenticated:
             coro.close()
             return
         task = asyncio.get_running_loop().create_task(coro)

@@ -74,8 +74,13 @@ class DeliveryManager:
 
         return folder_id
 
+    def _is_demo_mode(self) -> bool:
+        return bool(getattr(self.sync_engine, "demo_mode", False))
+
     async def deliver_newspaper(self, force: bool = False) -> dict[str, Any]:
         """Generate and upload today's morning newspaper."""
+        if self._is_demo_mode():
+            return {"status": "demo", "message": "Newspaper delivery is paused while Demo Mode is active"}
         settings = self.get_settings()
         today_str = datetime.date.today().strftime("%Y-%m-%d")
 
@@ -91,6 +96,7 @@ class DeliveryManager:
             device=settings.news_device,
             articles_per_feed=settings.news_articles_per_feed,
             full_body=settings.news_full_body,
+            include_images=settings.news_include_images,
         )
 
         folder_id = await self.ensure_folder(settings.news_folder)
@@ -124,6 +130,8 @@ class DeliveryManager:
 
     async def deliver_puzzles(self, force: bool = False) -> dict[str, Any]:
         """Fetch, crop and upload today's crosswords and sudoku puzzles."""
+        if self._is_demo_mode():
+            return {"status": "demo", "message": "Puzzle delivery is paused while Demo Mode is active"}
         settings = self.get_settings()
         today_str = datetime.date.today().strftime("%Y-%m-%d")
 
@@ -182,6 +190,8 @@ class DeliveryManager:
 
     async def check_scheduled_delivery(self) -> None:
         """Called periodically by background sync loop to deliver scheduled news and puzzles."""
+        if self._is_demo_mode():
+            return
         try:
             settings = self.get_settings()
             if not settings.news_enabled and not settings.puzzles_enabled:

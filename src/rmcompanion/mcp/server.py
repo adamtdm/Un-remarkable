@@ -16,6 +16,7 @@ from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
 from rmcompanion.store.db import Database
 from rmcompanion.sync.engine import SyncEngine
+from rmcompanion.task_role import task_role_lock
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,7 @@ def create_mcp_server(
     sync_engine: SyncEngine | None = None,
     task_extractor: TaskExtractor | None = None,
     notebook_editor: NotebookEditor | None = None,
+    task_sync_service: Any = None,
     settings: Settings | None = None,
 ) -> MCPServer:
     """Create and configure MCPServer instance with all reMarkable tools."""
@@ -243,7 +245,7 @@ def create_mcp_server(
 
     @server.tool(
         name="complete_task",
-        description="Mark an action item or task as completed.",
+        description="Mark an action item or task as completed (also propagates to Google Tasks / Todoist / Notion when linked).",
     )
     async def complete_task(task_id: str) -> dict[str, Any]:
         """Mark task completed.
@@ -251,10 +253,33 @@ def create_mcp_server(
         Args:
             task_id: The ID of the task to complete.
         """
-        ok = app_db.set_task_status(task_id, "completed")
-        if ok and sync_engine:
-            sync_engine.refresh_tasks_notebook(app_editor)
-        return {"ok": ok, "task_id": task_id, "status": "completed"}
+        with task_role_lock(app_db):
+            if not app_db.task_engine_enabled:
+                return {"ok": False, "error": "Task engine is disabled"}
+            ok = app_db.set_task_status(task_id, "completed")
+            propagated = False
+            if ok:
+                if task_sync_service:
+                    propagated = await task_sync_service.propagate_task_status(task_id, "completed")
+                    await task_sync_service.rebuild_task_notebooks(force=False)
+                elif sync_engine:
+                    sync_engine.refresh_tasks_notebook(app_editor)
+            return {"ok": ok, "task_id": task_id, "status": "completed", "external_synced": propagated}
+
+    @server.tool(
+        name="sync_external_tasks",
+        description="Run two-way synchronization between reMarkable tasks and connected external task apps (Google Tasks, Todoist, Notion).",
+    )
+    async def sync_external_tasks(force_notebooks: bool = False) -> dict[str, Any]:
+        """Trigger a full two-way external task sync cycle.
+
+        Args:
+            force_notebooks: If True, force rebuild of synced tablet task notebooks even if unchanged.
+        """
+        if not task_sync_service:
+            return {"ok": False, "error": "External task sync service is not initialized"}
+        with task_role_lock(app_db):
+            return await task_sync_service.sync_all(force_notebooks=force_notebooks)
 
     @server.tool(
         name="create_notebook",
@@ -283,9 +308,13 @@ def create_mcp_server(
             text: The task description to add (e.g. 'Order stylus replacement tips').
             notebook_title: Target notebook title (defaults to 'Tasks').
         """
-        res = app_editor.append_task_to_tasks_notebook(task_text=text, notebook_title=notebook_title)
-        _push(res)
-        return res
+        with task_role_lock(app_db):
+            if task_sync_service:
+                return await task_sync_service.capture_task(text, notebook_title)
+            res = app_editor.append_task_to_tasks_notebook(task_text=text, notebook_title=notebook_title)
+            if res.get("id"):
+                _push(res)
+            return res
 
     @server.tool(
         name="quick_capture",
@@ -304,8 +333,7 @@ def create_mcp_server(
             notebook_title: Target notebook title (defaults to 'Tasks' for tasks, 'Quick Notes' for notes).
         """
         if is_task:
-            res = app_editor.append_task_to_tasks_notebook(task_text=text, notebook_title=notebook_title or "Tasks")
-            _push(res)
+            return await append_task(text, notebook_title or "Tasks")
         else:
             title = notebook_title or "Quick Notes"
             res = app_editor.append_note_to_notebook(text=text, notebook_title=title)
@@ -373,6 +401,23 @@ def create_mcp_server(
         return res
 
     @server.tool(
+        name="move_documents",
+        description="Bulk-move multiple documents or folders to a destination folder (or root '') in a single batched cloud update.",
+    )
+    async def move_documents(doc_ids: list[str], parent_id: str = "") -> dict[str, Any]:
+        """Move multiple documents or folders to one destination folder.
+
+        Args:
+            doc_ids: List of document or folder UUIDs to move.
+            parent_id: Target folder UUID, or empty string "" for root library.
+        """
+        res = app_editor.move_documents(doc_ids=doc_ids, new_parent_id=parent_id)
+        moved_pairs = [(m["id"], m["parent_id"]) for m in res.get("moved", [])]
+        if sync_engine and moved_pairs:
+            sync_engine.spawn(sync_engine.move_remote_documents(moved_pairs))
+        return res
+
+    @server.tool(
         name="delete_document",
         description="Delete a document or folder (and all nested contents) from the reMarkable library.",
     )
@@ -384,7 +429,11 @@ def create_mcp_server(
         """
         res = app_editor.delete_document(doc_id=doc_id)
         if sync_engine:
-            sync_engine.spawn(sync_engine.delete_remote_document(doc_id))
+            deleted_ids = res.get("deleted_ids") or [doc_id]
+            if len(deleted_ids) > 1 and hasattr(sync_engine, "delete_remote_documents"):
+                sync_engine.spawn(sync_engine.delete_remote_documents(deleted_ids))
+            else:
+                sync_engine.spawn(sync_engine.delete_remote_document(doc_id))
         return res
 
     return server

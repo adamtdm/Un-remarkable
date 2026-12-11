@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import sqlite3
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from rmcompanion.config import Settings, get_settings
+from rmcompanion.task_rules import GENERATED_TASK_TAG, source_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -110,10 +112,19 @@ CREATE TABLE IF NOT EXISTS tasks (
     raw_text TEXT NOT NULL,
     clean_text TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'open',         -- 'open', 'completed'
-    marker_type TEXT NOT NULL DEFAULT 'star',     -- 'star', 'checkbox', 'todo'
+    marker_type TEXT NOT NULL DEFAULT 'star',     -- 'star', 'checkbox', 'todo', 'external'
     fingerprint TEXT UNIQUE,
     created_at REAL NOT NULL,
-    completed_at REAL
+    completed_at REAL,
+    external_provider TEXT NOT NULL DEFAULT '',
+    external_list_id TEXT NOT NULL DEFAULT '',
+    external_list_name TEXT NOT NULL DEFAULT '',
+    external_id TEXT NOT NULL DEFAULT '',
+    external_synced_at REAL,
+    sync_source TEXT NOT NULL DEFAULT 'remarkable',
+    updated_at REAL,
+    pending_external_action TEXT NOT NULL DEFAULT '',
+    deleted_at REAL
 );
 
 -- Web-reader-only view settings. Kept out of `documents` so cloud syncs never overwrite them.
@@ -121,7 +132,7 @@ CREATE TABLE IF NOT EXISTS doc_view_prefs (
     doc_id TEXT PRIMARY KEY,
     two_page BOOLEAN NOT NULL DEFAULT 0,
     rtl BOOLEAN NOT NULL DEFAULT 0,
-    cover_alone BOOLEAN NOT NULL DEFAULT 0,
+    cover_alone BOOLEAN NOT NULL DEFAULT 1,
     bookmarks TEXT NOT NULL DEFAULT '[]'
 );
 
@@ -157,12 +168,64 @@ class Database:
                 conn.execute("ALTER TABLE documents ADD COLUMN exclude_from_search BOOLEAN NOT NULL DEFAULT 0")
             except sqlite3.OperationalError:
                 pass  # column already exists
-            for col in ("rtl BOOLEAN NOT NULL DEFAULT 0", "cover_alone BOOLEAN NOT NULL DEFAULT 0",
-                        "bookmarks TEXT NOT NULL DEFAULT '[]'"):
+            for col in ("rtl BOOLEAN NOT NULL DEFAULT 0", "cover_alone BOOLEAN NOT NULL DEFAULT 1",
+                        "bookmarks TEXT NOT NULL DEFAULT '[]'", "page_turn_mode TEXT",
+                        "fit_mode TEXT NOT NULL DEFAULT 'fit-page'", "page_dark_mode BOOLEAN NOT NULL DEFAULT 1"):
                 try:
                     conn.execute(f"ALTER TABLE doc_view_prefs ADD COLUMN {col}")
                 except sqlite3.OperationalError:
                     pass
+            # One-time migration: switch previously saved default cover_alone=0 rows to cover_alone=1
+            # so two-page spreads show page 1 (cover) alone and pair (2,3), (4,5)... by default.
+            if not conn.execute("SELECT 1 FROM sync_state WHERE key = 'migrated_cover_alone_default_v1'").fetchone():
+                conn.execute("UPDATE doc_view_prefs SET cover_alone = 1 WHERE cover_alone = 0")
+                conn.execute(
+                    "INSERT INTO sync_state (key, value, updated_at) VALUES ('migrated_cover_alone_default_v1', '1', ?)",
+                    (time.time(),),
+                )
+            for col in (
+                "external_provider TEXT NOT NULL DEFAULT ''",
+                "external_list_id TEXT NOT NULL DEFAULT ''",
+                "external_list_name TEXT NOT NULL DEFAULT ''",
+                "external_id TEXT NOT NULL DEFAULT ''",
+                "external_synced_at REAL",
+                "sync_source TEXT NOT NULL DEFAULT 'remarkable'",
+                "updated_at REAL",
+                "pending_external_action TEXT NOT NULL DEFAULT ''",
+                "deleted_at REAL",
+                "create_target TEXT NOT NULL DEFAULT ''",
+                "create_attempt_at REAL",
+                "legacy_fingerprint TEXT",
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col}")
+                except sqlite3.OperationalError:
+                    pass
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tasks_external ON tasks(external_provider, external_list_id, external_id)"
+            )
+
+            if not conn.execute("SELECT 1 FROM sync_state WHERE key = 'task_identity_v2'").fetchone():
+                # Keep old IDs and provider links. A tombstone or linked row takes precedence
+                # if tasks on different pages already share the new key.
+                rows = conn.execute("""
+                    SELECT * FROM tasks WHERE doc_id != ''
+                    ORDER BY (status = 'deleted') DESC, (external_id != '') DESC, created_at, id
+                """).fetchall()
+                seen = set()
+                for row in rows:
+                    fp = source_fingerprint(row["doc_id"], row["raw_text"])
+                    if fp not in seen:
+                        conn.execute("UPDATE OR IGNORE tasks SET legacy_fingerprint=fingerprint, fingerprint=? WHERE id=?",
+                                     (fp, row["id"]))
+                        seen.add(fp)
+                    elif not row["external_id"] and row["status"] != "deleted":
+                        conn.execute("UPDATE tasks SET status='removed' WHERE id=?", (row["id"],))
+                conn.execute("INSERT INTO sync_state VALUES ('task_identity_v2', '1', ?)", (time.time(),))
+
+    @property
+    def task_engine_enabled(self) -> bool:
+        return self.get_state("task_engine", "on" if self.settings.task_engine else "off") == "on"
 
     @contextlib.contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -467,11 +530,15 @@ class Database:
         """Web reader choices for one document. Kept apart from synced data, which reMarkable owns."""
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT two_page, rtl, cover_alone, bookmarks FROM doc_view_prefs WHERE doc_id = ?", (doc_id,)
+                "SELECT two_page, rtl, cover_alone, bookmarks, page_turn_mode, fit_mode, page_dark_mode FROM doc_view_prefs WHERE doc_id = ?", (doc_id,)
             ).fetchone()
         if not row:
-            return {"two_page": False, "rtl": False, "cover_alone": False, "bookmarks": []}
+            return {"two_page": False, "rtl": False, "cover_alone": True, "bookmarks": [],
+                    "page_turn_mode": None, "fit_mode": "fit-page", "page_dark_mode": True}
         return {
+            "page_turn_mode": row["page_turn_mode"],
+            "fit_mode": row["fit_mode"],
+            "page_dark_mode": bool(row["page_dark_mode"]),
             "two_page": bool(row["two_page"]),
             "rtl": bool(row["rtl"]),
             "cover_alone": bool(row["cover_alone"]),
@@ -480,13 +547,15 @@ class Database:
 
     def set_view_prefs(self, doc_id: str, **changes: Any) -> dict[str, Any]:
         """Update some of a document's view prefs (two_page, rtl, cover_alone, bookmarks); return them all."""
-        prefs = {**self.get_view_prefs(doc_id), **changes}
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            prefs = {**self.get_view_prefs(doc_id), **changes}
             conn.execute(
-                "INSERT OR REPLACE INTO doc_view_prefs (doc_id, two_page, rtl, cover_alone, bookmarks)"
-                " VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO doc_view_prefs (doc_id, two_page, rtl, cover_alone, bookmarks, page_turn_mode, fit_mode, page_dark_mode)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (doc_id, prefs["two_page"], prefs["rtl"], prefs["cover_alone"],
-                 json.dumps(sorted(set(prefs["bookmarks"])))),
+                 json.dumps(sorted(set(prefs["bookmarks"]))), prefs["page_turn_mode"],
+                 prefs["fit_mode"], prefs["page_dark_mode"]),
             )
         prefs["bookmarks"] = sorted(set(prefs["bookmarks"]))
         return prefs
@@ -539,8 +608,9 @@ class Database:
         return all_excluded
 
     def get_descendant_ids(self, folder_id: str) -> list[str]:
-        """Get all descendant document and collection IDs under folder_id."""
+        """Get all descendant document and collection IDs under folder_id (cycle-safe)."""
         descendants: list[str] = []
+        visited: set[str] = {folder_id}
         queue = [folder_id]
         with self.connect() as conn:
             while queue:
@@ -550,9 +620,13 @@ class Database:
                     (curr,),
                 ).fetchall()
                 for r in rows:
-                    descendants.append(r["id"])
+                    rid = r["id"]
+                    if rid in visited:
+                        continue
+                    visited.add(rid)
+                    descendants.append(rid)
                     if r["type"] == "CollectionType":
-                        queue.append(r["id"])
+                        queue.append(rid)
         return descendants
 
     def get_folder_tree(self) -> list[dict[str, Any]]:
@@ -629,10 +703,6 @@ class Database:
                 f"DELETE FROM search_index WHERE doc_id IN ({placeholders})",
                 affected_ids,
             )
-            conn.execute(
-                f"DELETE FROM tasks WHERE doc_id IN ({placeholders})",
-                affected_ids,
-            )
         return affected_ids
 
     def set_exclude_from_search(self, doc_id: str, exclude: bool) -> list[str]:
@@ -655,10 +725,6 @@ class Database:
                     f"DELETE FROM search_index WHERE doc_id IN ({placeholders}) AND source NOT IN ('title')",
                     affected_ids,
                 )
-                conn.execute(
-                    f"DELETE FROM tasks WHERE doc_id IN ({placeholders})",
-                    affected_ids,
-                )
             return affected_ids
 
     def list_versions(self, doc_id: str) -> list[dict[str, Any]]:
@@ -676,15 +742,41 @@ class Database:
 
     # --- Search ---
 
+    def soft_delete_missing_cloud_docs(self, active_remote_ids: set[str]) -> list[str]:
+        """Mark previously cloud-synced documents absent from the cloud root as deleted."""
+        now = time.time()
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.id FROM documents d
+                WHERE d.deleted = 0
+                  AND EXISTS (SELECT 1 FROM snapshot_docs sd WHERE sd.doc_id = d.id)
+                """
+            ).fetchall()
+            missing = [r["id"] for r in rows if r["id"] not in active_remote_ids]
+            if not missing:
+                return []
+            placeholders = ",".join(["?"] * len(missing))
+            # Clear doc_hash so the doc is re-pulled (and undeleted) if it ever reappears in the
+            # cloud root unchanged; otherwise sync_once would skip it as "already up to date".
+            conn.execute(
+                f"UPDATE documents SET deleted = 1, doc_hash = '', updated_at = ? WHERE id IN ({placeholders})",
+                [now, *missing],
+            )
+            conn.execute(f"DELETE FROM search_index WHERE doc_id IN ({placeholders})", missing)
+            # Only remove unlinked local tasks; keep externally-linked rows so Todoist/Notion/Google IDs aren't lost.
+            conn.execute(f"DELETE FROM tasks WHERE doc_id IN ({placeholders}) AND external_id = ''", missing)
+            return missing
+
     def index_content(self, doc_id: str, page_idx: int, source: str, content: str) -> None:
-        """Add content to FTS5 search index."""
-        if not content.strip():
-            return
+        """Add or clear content in the FTS5 search index."""
         with self.connect() as conn:
             conn.execute(
                 "DELETE FROM search_index WHERE doc_id = ? AND page_idx = ? AND source = ?",
                 (doc_id, page_idx, source),
             )
+            if not content.strip():
+                return
             conn.execute(
                 "INSERT INTO search_index (doc_id, page_idx, source, content) VALUES (?, ?, ?, ?)",
                 (doc_id, page_idx, source, content),
@@ -763,58 +855,300 @@ class Database:
 
     # --- Task Consolidation ---
 
-    def upsert_task(self, task_data: dict[str, Any]) -> None:
+    def upsert_task(self, task_data: dict[str, Any]) -> str:
         """Insert or update a task, respecting fingerprint deduplication."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self.write_task(conn, task_data)
+
+    @staticmethod
+    def write_task(conn: sqlite3.Connection, task_data: dict[str, Any]) -> str:
         now = time.time()
         fingerprint = task_data.get("fingerprint") or ""
-        with self.connect() as conn:
-            if fingerprint:
-                existing = conn.execute("SELECT id, status FROM tasks WHERE fingerprint = ?", (fingerprint,)).fetchone()
-                if existing:
-                    # A task crossed out on the tablet is re-read as completed; never reopen one.
-                    if existing["status"] == "open" and task_data.get("status") == "completed":
-                        conn.execute(
-                            "UPDATE tasks SET status = 'completed', completed_at = ? WHERE id = ?",
-                            (task_data.get("completed_at") or now, existing["id"]),
-                        )
-                    return
+        if fingerprint:
+            existing = conn.execute(
+                "SELECT id, status, external_id FROM tasks WHERE fingerprint = ?",
+                (fingerprint,),
+            ).fetchone()
+            if not existing and task_data.get("doc_id"):
+                # Older releases also replaced raw_text on provider renames. In that
+                # case the original source spelling only survives in the old page hash.
+                doc_id = task_data["doc_id"]
+                original = task_data["raw_text"].rstrip(".").lower()
+                for legacy in conn.execute("SELECT id, page_idx, legacy_fingerprint FROM tasks "
+                                           "WHERE doc_id=? AND legacy_fingerprint IS NOT NULL", (doc_id,)):
+                    old_key = hashlib.sha256(f"{doc_id}:{legacy['page_idx']}:{original}".encode()).hexdigest()
+                    if old_key == legacy["legacy_fingerprint"]:
+                        conn.execute("UPDATE tasks SET fingerprint=?, legacy_fingerprint=NULL WHERE id=?",
+                                     (fingerprint, legacy["id"]))
+                        existing = conn.execute("SELECT id, status, external_id FROM tasks WHERE id=?",
+                                                (legacy["id"],)).fetchone()
+                        break
+            if existing:
+                # Deleted tombstones permanently block resurrection from re-scanned source notebooks.
+                if existing["status"] == "deleted":
+                    return existing["id"]
+                if task_data.get("doc_id"):
+                    conn.execute("UPDATE tasks SET page_idx = ?, legacy_fingerprint=NULL WHERE id = ?",
+                                 (task_data.get("page_idx", 0), existing["id"]))
+                # A task crossed out on the tablet is re-read as completed; never reopen one.
+                if existing["status"] == "open" and task_data.get("status") == "completed":
+                    pending = "status" if (existing["external_id"] or "") else ""
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET status = 'completed', completed_at = ?, updated_at = ?, pending_external_action = ?
+                        WHERE id = ?
+                        """,
+                        (task_data.get("completed_at") or now, now, pending, existing["id"]),
+                    )
+                return existing["id"]
 
-            conn.execute(
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                id, doc_id, page_idx, raw_text, clean_text, status, marker_type, fingerprint,
+                created_at, completed_at, external_provider, external_list_id, external_list_name,
+                external_id, external_synced_at, sync_source, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fingerprint) DO UPDATE SET
+                raw_text = excluded.raw_text,
+                clean_text = excluded.clean_text,
+                updated_at = excluded.updated_at
+            """,
+            (
+                task_data["id"],
+                task_data["doc_id"],
+                task_data.get("page_idx", 0),
+                task_data["raw_text"],
+                task_data["clean_text"],
+                task_data.get("status", "open"),
+                task_data.get("marker_type", "star"),
+                fingerprint,
+                task_data.get("created_at", now),
+                task_data.get("completed_at"),
+                task_data.get("external_provider", ""),
+                task_data.get("external_list_id", ""),
+                task_data.get("external_list_name", ""),
+                task_data.get("external_id", ""),
+                task_data.get("external_synced_at"),
+                task_data.get("sync_source", "remarkable"),
+                now,
+            ),
+        )
+
+        return task_data["id"]
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
                 """
-                INSERT INTO tasks (id, doc_id, page_idx, raw_text, clean_text, status, marker_type, fingerprint, created_at, completed_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(fingerprint) DO UPDATE SET
-                    raw_text = excluded.raw_text,
-                    clean_text = excluded.clean_text
+                SELECT t.*, d.visible_name AS doc_name
+                FROM tasks t
+                LEFT JOIN documents d ON t.doc_id = d.id
+                WHERE t.id = ?
                 """,
-                (
-                    task_data["id"],
-                    task_data["doc_id"],
-                    task_data.get("page_idx", 0),
-                    task_data["raw_text"],
-                    task_data["clean_text"],
-                    task_data.get("status", "open"),
-                    task_data.get("marker_type", "star"),
-                    fingerprint,
-                    task_data.get("created_at", now),
-                    task_data.get("completed_at"),
-                ),
+                (task_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def find_task_by_external(self, provider: str, list_id: str, external_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT t.*, d.visible_name AS doc_name
+                FROM tasks t
+                LEFT JOIN documents d ON t.doc_id = d.id
+                WHERE t.external_provider = ? AND t.external_list_id = ? AND t.external_id = ?
+                """,
+                (provider, list_id, external_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_tasks_for_external_list(
+        self,
+        provider: str,
+        list_id: str,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        query = """
+        SELECT t.*, d.visible_name AS doc_name
+        FROM tasks t
+        LEFT JOIN documents d ON t.doc_id = d.id
+        WHERE t.external_provider = ? AND t.external_list_id = ?
+          AND (d.deleted IS NULL OR d.deleted = 0)
+        """
+        params: list[Any] = [provider, list_id]
+        if status:
+            query += " AND t.status = ?"
+            params.append(status)
+        else:
+            query += " AND t.status IN ('open', 'completed')"
+        query += " ORDER BY t.status ASC, t.created_at ASC"
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(query, params).fetchall()]
+
+    def list_tasks_with_pending_actions(self) -> list[dict[str, Any]]:
+        """Return tasks (including soft-deleted tombstones) awaiting outbound external sync."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*, d.visible_name AS doc_name
+                FROM tasks t
+                LEFT JOIN documents d ON t.doc_id = d.id
+                WHERE COALESCE(t.pending_external_action, '') != ''
+                  AND COALESCE(t.external_id, '') != ''
+                ORDER BY t.updated_at ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def clear_task_pending_action(self, task_id: str) -> None:
+        now = time.time()
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE tasks SET pending_external_action = '', external_synced_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, task_id),
             )
 
-    def list_tasks(self, status: str | None = None, doc_id: str | None = None) -> list[dict[str, Any]]:
+    def list_unpushed_local_tasks(self) -> list[dict[str, Any]]:
+        """List open reMarkable-originated tasks not yet delivered to an external task manager."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*, d.visible_name AS doc_name
+                FROM tasks t
+                LEFT JOIN documents d ON t.doc_id = d.id
+                WHERE (t.status = 'open' OR t.create_attempt_at IS NOT NULL)
+                  AND COALESCE(t.sync_source, 'remarkable') = 'remarkable'
+                  AND COALESCE(t.external_id, '') = ''
+                  AND (d.deleted IS NULL OR d.deleted = 0)
+                ORDER BY t.created_at ASC
+                """
+            ).fetchall()
+            excluded_ids = self.get_all_excluded_ids()
+            return [dict(r) for r in rows if not (r["doc_id"] and r["doc_id"] in excluded_ids)]
+
+    def set_task_external_link(
+        self,
+        task_id: str,
+        *,
+        external_provider: str,
+        external_list_id: str,
+        external_list_name: str,
+        external_id: str,
+        created_title: str | None = None,
+    ) -> bool:
+        now = time.time()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET external_provider = ?, external_list_id = ?, external_list_name = ?,
+                    external_id = ?, external_synced_at = ?, updated_at = ?, create_target='', create_attempt_at=NULL,
+                    pending_external_action = CASE
+                        WHEN ? IS NULL THEN pending_external_action
+                        WHEN status='deleted' THEN 'delete'
+                        WHEN status='completed' THEN 'status'
+                        WHEN clean_text != ? THEN 'update'
+                        ELSE pending_external_action END
+                WHERE id = ?
+                """,
+                (external_provider, external_list_id, external_list_name, external_id, now, now, created_title, created_title, task_id),
+            )
+            return cur.rowcount > 0
+
+    def touch_task_external_synced(self, task_id: str) -> None:
+        now = time.time()
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE tasks SET external_synced_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, task_id),
+            )
+
+    def update_task_text(self, task_id: str, clean_text: str, *, mark_pending: bool = True) -> bool:
+        now = time.time()
+        with self.connect() as conn:
+            if mark_pending:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET raw_text = ?, clean_text = ?, updated_at = ?,
+                        pending_external_action = CASE
+                            WHEN COALESCE(external_id, '') != '' AND pending_external_action != 'delete' THEN 'update'
+                            ELSE pending_external_action
+                        END
+                    WHERE id = ? AND status != 'deleted'
+                    """,
+                    (clean_text, clean_text, now, task_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET raw_text = ?, clean_text = ?, updated_at = ?, external_synced_at = ?,
+                        pending_external_action = ''
+                    WHERE id = ? AND status != 'deleted'
+                    """,
+                    (clean_text, clean_text, now, now, task_id),
+                )
+            return cur.rowcount > 0
+
+    def list_tasks(
+        self,
+        status: str | None = None,
+        doc_id: str | None = None,
+        external_provider: str | None = None,
+    ) -> list[dict[str, Any]]:
         query = """
         SELECT t.*, d.visible_name AS doc_name, d.parent_id, d.exclude_from_search AS doc_excluded, d.deleted AS doc_deleted
         FROM tasks t
         LEFT JOIN documents d ON t.doc_id = d.id
-        WHERE (d.deleted IS NULL OR d.deleted = 0)
+        WHERE (t.external_id != '' OR d.deleted IS NULL OR d.deleted = 0)
         """
         params: list[Any] = []
         if status:
             query += " AND t.status = ?"
             params.append(status)
+        else:
+            query += " AND t.status IN ('open', 'completed')"
         if doc_id:
             query += " AND t.doc_id = ?"
             params.append(doc_id)
+        if external_provider:
+            if external_provider == "remarkable":
+                query += " AND COALESCE(t.external_provider, '') = ''"
+            else:
+                query += " AND t.external_provider = ?"
+                params.append(external_provider)
+        config = {}
+        with contextlib.suppress(ValueError):
+            config = json.loads(self.get_state("task_sync_config", "{}"))
+        lists = config.get("synced_lists", [])
+        generated = {sl["notebook_doc_id"] for sl in lists if sl.get("notebook_doc_id")}
+        generated.add(self.get_state("tasks_notebook_id", ""))
+        generated.discard("")
+        if generated:
+            slots = ",".join("?" for _ in generated)
+            query += f" AND t.doc_id NOT IN ({slots})"
+            params.extend(generated)
+        query += " AND NOT EXISTS (SELECT 1 FROM document_tags dt WHERE dt.doc_id=t.doc_id AND dt.tag=? AND dt.page_id='')"
+        params.append(GENERATED_TASK_TAG)
+        if config.get("enabled", True) and (lists or config.get("handwritten_routing", {}).get("enabled")):
+            followed = {(sl["provider"], sl["external_list_id"]) for sl in lists if sl.get("enabled", True)}
+            # A routing-only installation uses its configured destinations as its lists.
+            if not lists:
+                routing = config["handwritten_routing"]
+                destinations = [routing.get("default_target"), *routing.get("overrides", [])]
+                followed.update((t["provider"], t["external_list_id"]) for t in destinations if t)
+            if followed:
+                pairs = ",".join("(?,?)" for _ in followed)
+                query += f" AND (t.external_id='' OR (t.external_provider,t.external_list_id) IN ({pairs}))"
+                for provider, list_id in followed:
+                    params.extend((provider, list_id))
+            else:
+                query += " AND t.external_id=''"
         query += " ORDER BY t.status ASC, t.created_at DESC"
 
         with self.connect() as conn:
@@ -827,13 +1161,33 @@ class Database:
                 if not (r["doc_id"] and r["doc_id"] in excluded_ids)
             ]
 
-    def set_task_status(self, task_id: str, status: str) -> bool:
-        now = time.time() if status == "completed" else None
+    def set_task_status(self, task_id: str, status: str, *, mark_pending: bool = True) -> bool:
+        now = time.time()
+        completed_at = now if status == "completed" else None
         with self.connect() as conn:
-            cur = conn.execute(
-                "UPDATE tasks SET status = ?, completed_at = ? WHERE id = ?",
-                (status, now, task_id),
-            )
+            if mark_pending:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, completed_at = ?, updated_at = ?,
+                        pending_external_action = CASE
+                            WHEN COALESCE(external_id, '') != '' AND pending_external_action != 'delete' THEN 'status'
+                            ELSE pending_external_action
+                        END
+                    WHERE id = ? AND status != 'deleted'
+                    """,
+                    (status, completed_at, now, task_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, completed_at = ?, updated_at = ?, external_synced_at = ?,
+                        pending_external_action = ''
+                    WHERE id = ? AND status != 'deleted'
+                    """,
+                    (status, completed_at, now, now, task_id),
+                )
             return cur.rowcount > 0
 
     def complete_open_tasks(self) -> int:
@@ -842,14 +1196,35 @@ class Database:
         now = time.time()
         with self.connect() as conn:
             conn.executemany(
-                "UPDATE tasks SET status = 'completed', completed_at = ? WHERE id = ?",
-                [(now, i) for i in ids],
+                """
+                UPDATE tasks
+                SET status = 'completed', completed_at = ?, updated_at = ?,
+                    pending_external_action = CASE
+                        WHEN COALESCE(external_id, '') != '' THEN 'status'
+                        ELSE ''
+                    END
+                WHERE id = ?
+                """,
+                [(now, now, i) for i in ids],
             )
         return len(ids)
 
-    def delete_task(self, task_id: str) -> bool:
+    def delete_task(self, task_id: str, *, mark_pending: bool = True) -> bool:
+        """Soft-delete a task as a tombstone so source-notebook rescans and external pulls never resurrect it."""
+        now = time.time()
         with self.connect() as conn:
-            cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'deleted', deleted_at = ?, updated_at = ?,
+                    pending_external_action = CASE
+                        WHEN ? AND COALESCE(external_id, '') != '' THEN 'delete'
+                        ELSE ''
+                    END
+                WHERE id = ? AND status != 'deleted'
+                """,
+                (now, now, 1 if mark_pending else 0, task_id),
+            )
             return cur.rowcount > 0
 
     def count_open_tasks(self) -> int:

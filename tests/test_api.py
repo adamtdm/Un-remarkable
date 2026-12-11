@@ -254,7 +254,34 @@ def test_two_page_view_is_remembered_per_document(test_client):
     res = test_client.post(f"/api/documents/{doc_id}/view", json={"rtl": True, "bookmarks": [5, 1, 5]})
     assert res.json()["bookmarks"] == [1, 5]
     doc = test_client.get(f"/api/documents/{doc_id}").json()
-    assert (doc["two_page"], doc["rtl"], doc["cover_alone"], doc["bookmarks"]) == (True, True, False, [1, 5])
+    assert (doc["two_page"], doc["rtl"], doc["cover_alone"], doc["bookmarks"]) == (True, True, True, [1, 5])
+    # Cover alone can still be toggled off explicitly per document.
+    res_off = test_client.post(f"/api/documents/{doc_id}/view", json={"cover_alone": False})
+    assert res_off.json()["cover_alone"] is False
+
+
+def test_reading_preferences_are_per_file(test_client):
+    app = test_client.app
+    pdf = __import__("pymupdf").open()
+    pdf.new_page()
+    editor = app.state.notebook_editor
+    first = editor.import_pdf_file(title="Scroll book", pdf_bytes=pdf.tobytes(), parent_id="")["id"]
+    second = editor.import_pdf_file(title="Paged book", pdf_bytes=pdf.tobytes(), parent_id="")["id"]
+    choices = {"page_turn_mode": "scroll", "fit_mode": "fit-width", "page_dark_mode": False}
+    assert test_client.post(f"/api/documents/{first}/view", json=choices).status_code == 200
+    test_client.post(f"/api/documents/{first}/view", json={"rtl": True})
+    doc = test_client.get(f"/api/documents/{first}").json()
+    assert all(doc[key] == value for key, value in choices.items())
+    other = test_client.get(f"/api/documents/{second}").json()
+    assert other["page_turn_mode"] is None
+    assert other["fit_mode"] == "fit-page"
+    assert other["page_dark_mode"] is True
+    db = app.state.db
+    db.upsert_document({**db.get_document(first), "visible_name": "Renamed"})
+    db._init_db()  # Reopening / idempotent migrations keep preferences.
+    assert db.get_view_prefs(first)["page_turn_mode"] == "scroll"
+    for invalid in ({"page_turn_mode": "invalid"}, {"fit_mode": "invalid"}):
+        assert test_client.post(f"/api/documents/{first}/view", json=invalid).status_code == 422
 
 
 def test_table_of_contents_and_highlights(test_client):

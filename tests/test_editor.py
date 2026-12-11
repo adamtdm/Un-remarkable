@@ -223,10 +223,15 @@ def test_move_document_and_folder(test_env):
     note = editor.create_notebook(title="Daily Standup", initial_text="Notes here")
 
     # Move note into nested child folder
+    pages_before = db.get_document(note["id"])["pages"]
+    assert len(pages_before) == 1
     res = editor.move_document(note["id"], f_child["id"])
     assert res["parent_id"] == f_child["id"]
     updated_note = db.get_document(note["id"])
     assert updated_note["parent_id"] == f_child["id"]
+    # Moving must preserve document_pages for the new doc_hash so the reader isn't blank
+    assert updated_note["pages"] == pages_before
+    assert "Notes here" in editor.get_page_typed_text(note["id"], 0)
 
     # Move child folder to root
     editor.move_document(f_child["id"], "")
@@ -358,3 +363,80 @@ def test_update_document_position(test_env):
             assert content_dict["cPages"]["lastOpened"]["value"] == updated_doc["pages"][2]["page_id"]
 
 
+def test_bulk_move_documents_and_undo(test_env):
+    editor = test_env["editor"]
+    db = test_env["db"]
+
+    f_work = editor.create_folder(name="Work")
+    f_archive = editor.create_folder(name="Archive")
+    n1 = editor.create_notebook(title="Sprint 1")
+    n2 = editor.create_notebook(title="Sprint 2", parent_id=f_work["id"])
+    tasks_nb = editor.create_notebook(title="Tasks")
+
+    # Bulk move n1 (from root), n2 (from Work), f_archive (self-target -> error), and Tasks (root-only -> error)
+    res = editor.move_documents(
+        [n1["id"], n2["id"], f_archive["id"], tasks_nb["id"], n1["id"]],
+        f_archive["id"],
+    )
+    assert res["moved_count"] == 2
+    assert res["error_count"] == 2
+    assert {m["id"] for m in res["moved"]} == {n1["id"], n2["id"]}
+    assert db.get_document(n1["id"])["parent_id"] == f_archive["id"]
+    assert db.get_document(n2["id"])["parent_id"] == f_archive["id"]
+    assert db.get_document(tasks_nb["id"])["parent_id"] == ""
+
+    # Previous parents were captured accurately for Undo
+    prev_by_id = {m["id"]: m["previous_parent_id"] for m in res["moved"]}
+    assert prev_by_id == {n1["id"]: "", n2["id"]: f_work["id"]}
+
+    # Moving them again into Archive is a clean skip (no-op)
+    noop = editor.move_documents([n1["id"], n2["id"]], f_archive["id"])
+    assert noop["moved_count"] == 0
+    assert noop["skipped_count"] == 2
+
+    # Undo restores each item to its distinct original parent
+    undo_res = editor.move_documents_batch([(m["id"], m["previous_parent_id"]) for m in res["moved"]])
+    assert undo_res["moved_count"] == 2
+    assert db.get_document(n1["id"])["parent_id"] == ""
+    assert db.get_document(n2["id"])["parent_id"] == f_work["id"]
+
+
+def test_api_bulk_move_documents(test_env):
+    from fastapi.testclient import TestClient
+
+    from rmcompanion.web.app import create_app
+
+    settings = Settings(data_dir=test_env["db"].settings.data_dir)
+    app = create_app(settings=settings)
+    app.state.db = test_env["db"]
+    app.state.blob_store = test_env["blob_store"]
+    app.state.notebook_editor = test_env["editor"]
+
+    client = TestClient(app)
+
+    f1 = client.post("/api/folders", json={"name": "Projects", "parent_id": ""}).json()["folder"]
+    f2 = client.post("/api/folders", json={"name": "Personal", "parent_id": ""}).json()["folder"]
+    d1 = client.post("/api/documents/new", json={"title": "Note A", "initial_text": "A"}).json()
+    d2 = client.post("/api/documents/new", json={"title": "Note B", "initial_text": "B", "parent_id": f2["id"]}).json()
+
+    # Empty request -> 400
+    assert client.post("/api/documents/bulk-move", json={}).status_code == 400
+    # Missing destination folder -> 404
+    assert client.post("/api/documents/bulk-move", json={"doc_ids": [d1["id"]], "parent_id": "missing"}).status_code == 404
+
+    # Bulk move both notes into Projects
+    resp = client.post("/api/documents/bulk-move", json={"doc_ids": [d1["id"], d2["id"]], "parent_id": f1["id"]})
+    assert resp.status_code == 200
+    moved = resp.json()["result"]["moved"]
+    assert len(moved) == 2
+    assert client.get(f"/api/documents/{d1['id']}").json()["parent_id"] == f1["id"]
+    assert client.get(f"/api/documents/{d2['id']}").json()["parent_id"] == f1["id"]
+
+    # Undo via heterogeneous moves payload
+    undo_resp = client.post(
+        "/api/documents/bulk-move",
+        json={"moves": [{"doc_id": m["id"], "parent_id": m["previous_parent_id"]} for m in moved]},
+    )
+    assert undo_resp.status_code == 200
+    assert client.get(f"/api/documents/{d1['id']}").json()["parent_id"] == ""
+    assert client.get(f"/api/documents/{d2['id']}").json()["parent_id"] == f2["id"]
