@@ -135,6 +135,7 @@ async def test_mcp_writes_are_pushed_to_cloud(tmp_path):
         async def push_local_notebook(self, *a): ...
         async def create_remote_folder(self, *a): ...
         async def move_remote_document(self, *a): ...
+        async def move_remote_documents(self, *a): ...
         async def delete_remote_document(self, *a): ...
 
     settings = Settings(data_dir=tmp_path)
@@ -145,8 +146,11 @@ async def test_mcp_writes_are_pushed_to_cloud(tmp_path):
     folder = await tools["create_folder"].fn(name="Inbox")
     await tools["quick_capture"].fn(text="Buy tips", is_task=True)
     await tools["quick_capture"].fn(text="Idea", is_task=False)
-    await tools["create_notebook"].fn(title="Fresh")
+    nb1 = await tools["create_notebook"].fn(title="Fresh")
+    nb2 = await tools["create_notebook"].fn(title="Second")
     await tools["move_document"].fn(doc_id=folder["id"], parent_id="")
+    bulk = await tools["move_documents"].fn(doc_ids=[nb1["id"], nb2["id"]], parent_id=folder["id"])
+    assert bulk["moved_count"] == 2
     await tools["delete_document"].fn(doc_id=folder["id"])
 
     assert fake.calls == [
@@ -154,6 +158,8 @@ async def test_mcp_writes_are_pushed_to_cloud(tmp_path):
         "push_local_notebook",
         "push_local_notebook",
         "push_local_notebook",
+        "push_local_notebook",
         "move_remote_document",
+        "move_remote_documents",
         "delete_remote_document",
     ]

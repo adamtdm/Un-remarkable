@@ -242,7 +242,7 @@ def test_page_order_keys_sort_in_page_order():
     assert len(set(keys)) == 1000
 
 
-async def test_vision_scan_skips_pages_without_handwriting(tmp_path):
+async def test_I7_vision_scan_skips_pages_without_handwriting(tmp_path):
     from rmcompanion.config import Settings
     from rmcompanion.intelligence.task_extractor import TaskExtractor
     from rmcompanion.store.blob_store import BlobStore
@@ -254,16 +254,24 @@ async def test_vision_scan_skips_pages_without_handwriting(tmp_path):
         {"page_idx": 0, "page_id": "p0", "deleted": False, "redir": 0},
         {"page_idx": 1, "page_id": "p1", "deleted": False, "redir": 1},
     ])
-    db.set_document_files("h", [{"file_id": "book/p1.rm", "blob_hash": "x", "file_type": "rm", "size": 1}])
+    import hashlib
+    from pathlib import Path
+
+    ink = Path("tests/fixtures/rm/Lines_v2.rm").read_bytes()
+    digest = hashlib.sha256(ink).hexdigest()
+    blobs = BlobStore(settings=db.settings)
+    blobs.put(digest, ink)
+    db.set_document_files("h", [{"file_id": "book/p1.rm", "blob_hash": digest, "file_type": "rm", "size": len(ink)}])
 
     scanned: list[int] = []
 
     class Extractor(TaskExtractor):
-        async def extract_from_handwriting_page(self, doc_id, page_idx):
+        async def _read_handwriting_page(self, doc_id, page_idx):
             scanned.append(page_idx)
             return []
 
     ex = Extractor(db=db, blob_store=BlobStore(settings=Settings(data_dir=tmp_path)), exporter=None, vision_provider=object())
+    await ex.scan_document_for_tasks("book")
     await ex.scan_document_for_tasks("book")
     assert scanned == [1]
 
@@ -322,3 +330,73 @@ def test_tasks_notebook_sync_api(tmp_path):
         res = client.post("/api/tasks/export-to-notebook", json={"notebook_title": "Tasks"})
         assert res.status_code == 200
         assert res.json()["result"].get("skipped") is True
+
+
+def test_I3_I8_shared_task_fixtures():
+    import json
+    from pathlib import Path
+
+    from rmcompanion.task_rules import GENERATED_TASK_TAG, normalize_task_text
+
+    fixtures = json.loads((Path(__file__).parents[1] / "docs/task-fixtures.json").read_text())
+    assert fixtures["generated_tag"] == GENERATED_TASK_TAG
+    for case in fixtures["normalization"]:
+        assert normalize_task_text(case["input"]) == case["key"]
+    for case in fixtures["extraction"]:
+        found = extract_tasks_from_text(case["input"], bullet_aware=True)
+        assert [{"key": normalize_task_text(t["text"]), "status": t["status"]} for t in found] == case["found"]
+
+
+def test_I1_I2_I5_N1_N2_N3_N4_source_changes(tmp_path):
+    app = create_app(settings=Settings(data_dir=tmp_path))
+    scan = app.state.task_extractor.extract_from_typed_page
+    db = app.state.db
+    first = scan("notes", 0, "* Plan lunch")[0]
+    scan("notes", 0, "")
+    assert db.list_tasks() == []
+    moved = scan("notes", 1, "[ ] **PLAN  LUNCH**.")[0]
+    assert moved["id"] == first["id"]
+    edited = scan("notes", 1, "[x] Plan dinner")[0]
+    assert (edited["id"], edited["clean_text"], edited["status"]) == (first["id"], "Plan dinner", "completed")
+    db.delete_task(first["id"])
+    assert scan("notes", 2, "* __Plan dinner__.") == []
+
+
+def test_R2_R3_R4_R8_engine_role_and_meeting_capture(tmp_path):
+    settings = Settings(data_dir=tmp_path)
+    app = create_app(settings=settings)
+    with TestClient(app) as api:
+        assert api.get("/api/tasks/engine").json() == {"engine": True}
+        api.put("/api/tasks/notebook-sync", json={"enabled": False}).raise_for_status()
+        payload = {"id": "meeting-abc-action-1", "text": "Send minutes"}
+        for _ in range(2):
+            assert api.post("/api/tasks", json=payload).json()["result"]["task_id"] == payload["id"]
+        assert [t["id"] for t in api.get("/api/tasks").json()] == [payload["id"]]
+        api.delete("/api/tasks/meeting-abc-action-1").raise_for_status()
+        api.post("/api/tasks", json=payload).raise_for_status()
+        assert api.get("/api/tasks").json() == []
+        assert api.put("/api/tasks/engine", json={"enabled": False}).json() == {"engine": False}
+        for path, body in [("tasks", payload), ("tasks/scan-all", {}), ("task-sync/sync", {"force_notebooks": True}),
+                           ("notes/quick-capture", {"text": "another task"})]:
+            assert api.post("/api/" + path, json=body).status_code == 409
+        app.state.notebook_editor.create_notebook("Ordinary notes", "* Ignore while disabled")
+        assert api.get("/api/tasks").json() == []
+        assert api.get("/api/documents").status_code == 200
+    with TestClient(create_app(settings=settings)) as restarted:
+        assert restarted.get("/api/tasks/engine").json() == {"engine": False}
+
+
+def test_I6_generated_tag_survives_cloud_format_and_skips_foreign_mirror(tmp_path):
+    import json
+
+    from rmcompanion.task_rules import GENERATED_TASK_TAG
+
+    app = create_app(settings=Settings(data_dir=tmp_path))
+    db = app.state.db
+    printed = app.state.notebook_editor.append_task_to_tasks_notebook("Call Sam")
+    doc = db.get_document(printed["id"])
+    content = next(f for f in doc["files"] if f["file_id"].endswith(".content"))
+    assert GENERATED_TASK_TAG in {t["name"] for t in json.loads(app.state.blob_store.get(content["blob_hash"]))["tags"]}
+    db.set_document_tags("mac-travel", [{"tag": GENERATED_TASK_TAG}])
+    assert app.state.task_extractor.extract_from_typed_page("mac-travel", 0, "**Heading**\n[ ] Pack bags") == []
+    assert db.count_open_tasks() == 1

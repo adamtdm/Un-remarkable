@@ -10,10 +10,26 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Un-remarkable">
   <link rel="manifest" href="/manifest.json">
-  <link rel="apple-touch-icon" href="/icon.svg?v=20261103d">
-  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=20261103d">
-  <link rel="stylesheet" href="/style.css?v=20261111b">
+  <link rel="apple-touch-icon" href="/icon.svg?v=news2-20261103d">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg?v=news2-20261103d">
+  <link rel="stylesheet" href="/style.css?v=20261209-audit-fixes">
   <script>
+    if (/^\/tasks\/?$/.test(location.pathname)) document.documentElement.dataset.view = "tasks";
+    // Apply saved Theme, Experimental Mac UI (Column Rules), and Accent Colour immediately before first paint to prevent flicker
+    try {
+      var savedThemePref = localStorage.getItem("rmc_theme_pref") || "auto";
+      var savedTheme = savedThemePref === "auto"
+        ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+        : (savedThemePref === "light" ? "light" : "dark");
+      document.documentElement.setAttribute("data-theme", savedTheme);
+      if (localStorage.getItem("rmc_mac_ui") === "1") {
+        document.documentElement.setAttribute("data-ui", "mac");
+      }
+      var savedAccent = localStorage.getItem("rmc_accent_preset");
+      if (savedAccent) {
+        document.documentElement.setAttribute("data-accent", savedAccent);
+      }
+    } catch (_) {}
     // Immediately unregister all Service Workers and clear CacheStorage
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.getRegistrations().then(function(registrations) {
@@ -32,7 +48,7 @@
 <body>
   <!-- Header -->
   <header>
-    <a class="brand" id="brand-home" title="Un-remarkable Home">
+    <a href="/" class="brand" id="brand-home" title="Un-remarkable Home">
       <span class="brand-logo-tile" aria-hidden="true">
         <svg class="brand-logo-monogram" viewBox="0 0 108 108" width="18" height="18" fill="none">
           <path d="M 32 34 L 32 58 C 32 68 40 75 43 75 C 46 75 54 68 54 58 L 54 34 L 65 34 C 73 34 76 39 76 44.5 C 76 50 73 55 65 55 L 54 55" 
@@ -43,6 +59,14 @@
       </span>
       <span>Un-remarkable</span>
     </a>
+
+    <!-- Experimental Mac UI (Column Rules) Center Section Tabs -->
+    <nav id="mac-section-tabs" class="mac-section-tabs" aria-label="Primary sections">
+      <button type="button" class="mac-section-tab active" data-mac-tab="library">library</button>
+      <a href="/tasks" class="mac-section-tab" data-mac-tab="tasks">tasks <span id="mac-tab-tasks-count" class="mac-tab-count"></span></a>
+      <button type="button" class="mac-section-tab" data-mac-tab="highlights">highlights</button>
+      <button type="button" class="mac-section-tab" data-mac-tab="settings">settings</button>
+    </nav>
 
     <div class="header-search">
       <div class="search-input-wrapper">
@@ -57,6 +81,11 @@
     </div>
 
     <div class="header-actions">
+      <button id="demo-mode-header-pill" class="demo-mode-pill" style="display: none;" title="Demo Mode is active — your real library is paused. Click to manage or exit.">
+        <span class="demo-mode-pill-dot" aria-hidden="true"></span>
+        <span>Demo</span>
+      </button>
+
       <button id="btn-sync-status" class="sync-status-icon-btn" title="Sync Status: Checking... (Click to view logs)" aria-label="Sync Status and Logs">
         <span id="sync-status-dot" class="sync-status-dot unauth"></span>
         <svg id="sync-icon-svg" class="sync-icon-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -144,14 +173,14 @@
         </div>
       </div>
 
-      <button id="btn-tasks-toggle" class="btn btn-sm" title="Consolidated Tasks">
+      <a href="/tasks" id="btn-tasks-toggle" class="btn btn-sm" title="Tasks" aria-label="Tasks">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <polyline points="9 11 12 14 22 4"></polyline>
           <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
         </svg>
         <span>Tasks</span>
         <span id="tasks-badge" class="badge-count" style="display: none;">0</span>
-      </button>
+      </a>
 
       <button id="btn-highlights-toggle" class="btn btn-icon" title="Highlights from all your books" aria-label="Highlights">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l-6 6v3h9l3-3"></path><path d="M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"></path></svg>
@@ -214,85 +243,170 @@
 
   <!-- Library View -->
   <main id="library-view">
-    <div class="toolbar">
-      <div class="toolbar-left">
-        <div id="breadcrumbs" class="breadcrumbs">
-          <a href="#" data-folder="">Home</a>
-        </div>
-        <div class="toolbar-center-actions" id="folder-options-container" style="display: none; position: relative;">
-          <button id="btn-folder-options" class="btn btn-sm btn-icon" title="Folder options" aria-label="Folder options" aria-haspopup="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="12" cy="12" r="1.5"></circle>
-              <circle cx="12" cy="5" r="1.5"></circle>
-              <circle cx="12" cy="19" r="1.5"></circle>
-            </svg>
-          </button>
-          <div id="folder-options-menu" class="dropdown-menu" style="display: none; min-width: 220px; left: 0;">
-            <button id="menu-folder-exclude" class="menu-item">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line></svg>
-              <span id="folder-exclude-label">Exclude from Search</span>
-            </button>
-            <button id="menu-folder-new-subfolder" class="menu-item">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><line x1="12" y1="11" x2="12" y2="17"></line><line x1="9" y1="14" x2="15" y2="14"></line></svg>
-              <span>New Subfolder...</span>
-            </button>
+    <div id="mac-workspace" class="mac-workspace">
+      <div class="mac-main-column">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <div id="breadcrumbs" class="breadcrumbs">
+              <a href="#" data-folder="">Home</a>
+            </div>
+            <span id="mac-library-count" class="mac-col-count"></span>
+            <div class="toolbar-center-actions" id="folder-options-container" style="display: none; position: relative;">
+              <button id="btn-folder-options" class="btn btn-sm btn-icon" title="Folder options" aria-label="Folder options" aria-haspopup="true">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="1.5"></circle>
+                  <circle cx="12" cy="5" r="1.5"></circle>
+                  <circle cx="12" cy="19" r="1.5"></circle>
+                </svg>
+              </button>
+              <div id="folder-options-menu" class="dropdown-menu" style="display: none; min-width: 220px; left: 0;">
+                <button id="menu-folder-exclude" class="menu-item">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line></svg>
+                  <span id="folder-exclude-label">Exclude from Search</span>
+                </button>
+                <button id="menu-folder-new-subfolder" class="menu-item">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><line x1="12" y1="11" x2="12" y2="17"></line><line x1="9" y1="14" x2="15" y2="14"></line></svg>
+                  <span>New Subfolder...</span>
+                </button>
+                <button id="menu-folder-move" class="menu-item">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><polyline points="12 10 16 14 12 18"></polyline><line x1="8" y1="14" x2="16" y2="14"></line></svg>
+                  <span>Move This Folder...</span>
+                </button>
+              </div>
+            </div>
           </div>
+
+          <div class="toolbar-right">
+            <div class="filter-tabs">
+              <button class="filter-tab active" data-type="">All</button>
+              <button class="filter-tab" data-type="folder">Folders</button>
+              <button class="filter-tab" data-type="notebook">Notebooks</button>
+              <button class="filter-tab" data-type="pdf">PDFs</button>
+              <button class="filter-tab" data-type="epub">EPUBs</button>
+              <button class="filter-tab" data-type="excluded">Excluded</button>
+            </div>
+
+            <div class="toolbar-controls">
+              <button type="button" id="btn-select-mode" class="btn btn-sm btn-select-mode" aria-pressed="false" title="Select notebooks and folders to move in bulk">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="5" width="6" height="6" rx="1"></rect>
+                  <path d="m4.5 8 1.2 1.2L8 6.8"></path>
+                  <line x1="13" y1="8" x2="21" y2="8"></line>
+                  <rect x="3" y="13" width="6" height="6" rx="1"></rect>
+                  <line x1="13" y1="16" x2="21" y2="16"></line>
+                </svg>
+                <span>Select</span>
+              </button>
+
+              <div class="toolbar-sort">
+                <label for="select-sort" class="sort-label">Sort:</label>
+                <select id="select-sort" class="select-sort" aria-label="Sort documents">
+                  <option value="modified-desc">Modified (Newest)</option>
+                  <option value="modified-asc">Modified (Oldest)</option>
+                  <option value="name-asc">Name (A–Z)</option>
+                  <option value="name-desc">Name (Z–A)</option>
+                  <option value="pages-desc">Most Pages</option>
+                </select>
+              </div>
+
+              <div class="toolbar-view-mode">
+                <button id="btn-view-grid" class="btn btn-icon btn-sm active" title="Grid View" aria-label="Grid View">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="3" y="3" width="7" height="7"></rect>
+                    <rect x="14" y="3" width="7" height="7"></rect>
+                    <rect x="14" y="14" width="7" height="7"></rect>
+                    <rect x="3" y="14" width="7" height="7"></rect>
+                  </svg>
+                </button>
+                <button id="btn-view-list" class="btn btn-icon btn-sm" title="List View" aria-label="List View">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <line x1="8" y1="6" x2="21" y2="6"></line>
+                    <line x1="8" y1="12" x2="21" y2="12"></line>
+                    <line x1="8" y1="18" x2="21" y2="18"></line>
+                    <line x1="3" y1="6" x2="3.01" y2="6"></line>
+                    <line x1="3" y1="12" x2="3.01" y2="12"></line>
+                    <line x1="3" y1="18" x2="3.01" y2="18"></line>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Experimental Mac UI: 200px PickUpBand (Continue Reading / Writing hero) -->
+        <section id="mac-pickup-band" class="mac-pickup-band" hidden aria-label="Continue reading"></section>
+
+        <section id="continue-shelf" class="continue-shelf" hidden aria-labelledby="continue-shelf-title">
+          <h2 id="continue-shelf-title" class="shelf-title">Continue Reading</h2>
+          <div id="continue-shelf-row" class="shelf-row"></div>
+        </section>
+
+        <div id="doc-grid" class="doc-grid">
+          <!-- Injected by JavaScript -->
         </div>
       </div>
 
-      <div class="toolbar-right">
-        <div class="filter-tabs">
-          <button class="filter-tab active" data-type="">All</button>
-          <button class="filter-tab" data-type="folder">Folders</button>
-          <button class="filter-tab" data-type="notebook">Notebooks</button>
-          <button class="filter-tab" data-type="pdf">PDFs</button>
-          <button class="filter-tab" data-type="epub">EPUBs</button>
-          <button class="filter-tab" data-type="excluded">Excluded</button>
-        </div>
-
-        <div class="toolbar-controls">
-          <div class="toolbar-sort">
-            <label for="select-sort" class="sort-label">Sort:</label>
-            <select id="select-sort" class="select-sort" aria-label="Sort documents">
-              <option value="modified-desc">Modified (Newest)</option>
-              <option value="modified-asc">Modified (Oldest)</option>
-              <option value="name-asc">Name (A–Z)</option>
-              <option value="name-desc">Name (Z–A)</option>
-              <option value="pages-desc">Most Pages</option>
-            </select>
+      <!-- Experimental Mac UI: Column 3 ("today") -->
+      <aside id="mac-col-today" class="mac-side-column" aria-label="Today column">
+        <button type="button" class="mac-rail-expand" data-mac-expand="today" title="Expand today column" aria-label="Expand today column">
+          <span class="mac-rail-icon">⇤</span>
+          <span class="mac-rail-label">today</span>
+        </button>
+        <div class="mac-col-inner">
+          <div class="mac-col-header">
+            <span class="mac-col-title">today</span>
+            <button type="button" class="mac-col-hide-btn" data-mac-collapse="today" title="Fold today column" aria-label="Fold today column">⇥</button>
           </div>
-
-          <div class="toolbar-view-mode">
-            <button id="btn-view-grid" class="btn btn-icon btn-sm active" title="Grid View" aria-label="Grid View">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="3" y="3" width="7" height="7"></rect>
-                <rect x="14" y="3" width="7" height="7"></rect>
-                <rect x="14" y="14" width="7" height="7"></rect>
-                <rect x="3" y="14" width="7" height="7"></rect>
-              </svg>
-            </button>
-            <button id="btn-view-list" class="btn btn-icon btn-sm" title="List View" aria-label="List View">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <line x1="8" y1="6" x2="21" y2="6"></line>
-                <line x1="8" y1="12" x2="21" y2="12"></line>
-                <line x1="8" y1="18" x2="21" y2="18"></line>
-                <line x1="3" y1="6" x2="3.01" y2="6"></line>
-                <line x1="3" y1="12" x2="3.01" y2="12"></line>
-                <line x1="3" y1="18" x2="3.01" y2="18"></line>
-              </svg>
-            </button>
+          <div class="mac-col-scroll">
+            <div id="mac-today-band" class="mac-col-band"></div>
+            <div class="mac-ruled-section">
+              <div class="mac-section-heading">
+                <span id="mac-today-tasks-heading">open tasks</span>
+                <button type="button" class="mac-section-link" id="mac-today-tasks-all">all →</button>
+              </div>
+              <div id="mac-today-tasks" class="mac-ruled-list"></div>
+            </div>
+            <div class="mac-ruled-section">
+              <div class="mac-section-heading">
+                <span>changed recently</span>
+              </div>
+              <div id="mac-today-changed" class="mac-ruled-list"></div>
+            </div>
           </div>
         </div>
-      </div>
-    </div>
+      </aside>
 
-    <section id="continue-shelf" class="continue-shelf" hidden aria-labelledby="continue-shelf-title">
-      <h2 id="continue-shelf-title" class="shelf-title">Continue Reading</h2>
-      <div id="continue-shelf-row" class="shelf-row"></div>
-    </section>
-
-    <div id="doc-grid" class="doc-grid">
-      <!-- Injected by JavaScript -->
+      <!-- Experimental Mac UI: Column 4 ("tablet") -->
+      <aside id="mac-col-tablet" class="mac-side-column" aria-label="Tablet column">
+        <button type="button" class="mac-rail-expand" data-mac-expand="tablet" title="Expand tablet column" aria-label="Expand tablet column">
+          <span class="mac-rail-icon">⇤</span>
+          <span class="mac-rail-label">tablet</span>
+        </button>
+        <div class="mac-col-inner">
+          <div class="mac-col-header">
+            <span class="mac-col-title">tablet</span>
+            <button type="button" class="mac-col-hide-btn" data-mac-collapse="tablet" title="Fold tablet column" aria-label="Fold tablet column">⇥</button>
+          </div>
+          <div class="mac-col-scroll">
+            <div id="mac-tablet-band" class="mac-col-band"></div>
+            <div class="mac-ruled-section">
+              <div class="mac-section-heading">
+                <span>folders</span>
+                <button type="button" class="mac-section-link" id="mac-tablet-folders-all">all →</button>
+              </div>
+              <div id="mac-tablet-folders" class="mac-ruled-list"></div>
+            </div>
+            <div class="mac-ruled-section">
+              <div class="mac-section-heading"><span>kinds</span></div>
+              <div id="mac-tablet-kinds" class="mac-ruled-list"></div>
+            </div>
+            <div class="mac-ruled-section">
+              <div class="mac-section-heading"><span>more</span></div>
+              <div id="mac-tablet-more" class="mac-ruled-list"></div>
+            </div>
+          </div>
+        </div>
+      </aside>
     </div>
   </main>
 
@@ -339,6 +453,12 @@
             </svg>
           </button>
           <div id="reader-more-menu-desktop" class="dropdown-menu" style="display: none; right: 0; min-width: 220px;">
+<form class="file-reading-form" aria-label="Reading mode for this file">
+<label for="file-reading-desktop">Reading mode for this file</label>
+<select id="file-reading-desktop" name="page_turn_mode" class="file-reading-mode modal-input">
+<option value="both">Swipe and tap</option><option value="swipe">Swipe only</option><option value="tap">Tap only</option><option value="scroll">Continuous scroll</option>
+</select><button type="submit" class="btn">Apply to this file</button>
+<p class="form-hint">Reading preferences are remembered for this file.</p></form>
             <button id="btn-reader-rtl" class="menu-item" aria-pressed="false">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="20" y1="12" x2="4" y2="12"></line><polyline points="10 18 4 12 10 6"></polyline></svg>
               <span id="reader-rtl-label">Right-to-Left (Manga): Off</span>
@@ -346,6 +466,10 @@
             <button id="btn-reader-cover" class="menu-item" aria-pressed="false">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="3" width="10" height="18" rx="1"></rect></svg>
               <span id="reader-cover-label">Cover Page Alone: Off</span>
+            </button>
+            <button id="btn-reader-move" class="menu-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><polyline points="12 10 16 14 12 18"></polyline><line x1="8" y1="14" x2="16" y2="14"></line></svg>
+              <span>Move to Folder...</span>
             </button>
             <button id="btn-reader-convert" class="menu-item">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="2" width="16" height="20" rx="2" ry="2"></rect><circle cx="12" cy="18" r="1"></circle></svg>
@@ -389,11 +513,12 @@
       </div>
     </div>
 
+    <button id="reader-menu-trigger" aria-label="Show reading controls" title="Show reading controls"></button>
     <div class="reader-content" id="reader-content">
       <!-- Interactive tap/click zones in fullscreen -->
       <div id="reader-click-zones" class="reader-click-zones" style="display: none;">
         <div id="zone-prev" class="reader-zone reader-zone-prev" title="Previous Page"></div>
-        <div id="zone-center" class="reader-zone reader-zone-center" title="Toggle Controls"></div>
+        <div id="zone-center" class="reader-zone reader-zone-center" title="Reading area"></div>
         <div id="zone-next" class="reader-zone reader-zone-next" title="Next Page"></div>
       </div>
       <div id="reader-canvas-wrapper">
@@ -638,60 +763,53 @@
     </div>
   </div>
 
-  <!-- Tasks Modal -->
-  <div id="tasks-modal" class="modal-backdrop" style="display: none;">
-    <div class="modal modal-lg">
-      <div class="modal-header">
-        <div style="display: flex; align-items: center; gap: 0.6rem;">
-          <h2 style="display: flex; align-items: center; gap: 0.5rem;">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"></polyline><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
-            <span>Consolidated Tasks</span>
-          </h2>
-          <span id="tasks-count-pill" class="slider-stop-badge">0 Open</span>
+  <!-- Tasks page -->
+  <main id="tasks-view" style="display: none;" aria-labelledby="tasks-page-title">
+    <div class="tasks-context">
+      <a id="btn-tasks-back" href="/">
+        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m10 5-7 7 7 7M3 12h18"/></svg>
+        Library
+      </a>
+      <details class="tasks-controls">
+        <summary>Task controls
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="tasks-controls-panel">
+          <section aria-labelledby="tasks-engine-heading">
+            <h2 id="tasks-engine-heading">Task engine</h2>
+            <label><input id="toggle-task-engine" type="checkbox" disabled> Run the task engine</label>
+            <label><input id="toggle-tasks-notebook-sync" type="checkbox" checked> Keep Tasks notebook on tablet</label>
+          </section>
+          <section aria-labelledby="tasks-sync-heading">
+            <h2 id="tasks-sync-heading">Sync</h2>
+            <div class="tasks-control-buttons">
+              <button id="btn-tasks-scan-all" type="button" class="btn btn-sm"><span>Scan documents</span></button>
+              <button id="btn-sync-tasks-notebook" type="button" class="btn btn-sm"><span>Sync Tasks notebook</span></button>
+              <button id="btn-tasks-sync-external" type="button" class="btn btn-sm"><span>Sync apps</span></button>
+              <button id="btn-tasks-open-sync-settings" type="button" class="btn btn-sm"><span>Sync settings</span></button>
+            </div>
+          </section>
+          <button id="btn-tasks-complete-all" type="button" class="btn btn-sm"><span>Mark all complete</span></button>
         </div>
-        <button id="btn-tasks-close" class="btn btn-icon">✕</button>
-      </div>
-
-      <div class="tasks-toolbar">
-        <div class="tasks-filter-pills">
-          <button class="search-pill active" data-task-filter="open">Open</button>
-          <button class="search-pill" data-task-filter="completed">Completed</button>
-          <button class="search-pill" data-task-filter="all">All</button>
-        </div>
-        <div style="display: flex; gap: 0.5rem;">
-          <label class="tasks-notebook-sync-toggle" title="Turn off when another app (e.g. Un-remarkable for Mac) maintains the Tasks notebook on your tablet" style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.85rem;">
-            <input type="checkbox" id="toggle-tasks-notebook-sync" checked>
-            <span>Keep Tasks notebook on tablet</span>
-          </label>
-          <button id="btn-sync-tasks-notebook" class="btn btn-sm btn-accent" title="Consolidate all open tasks into the synced reMarkable Tasks notebook">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
-            <span>Sync to 'Tasks' Notebook</span>
-          </button>
-          <button id="btn-tasks-complete-all" class="btn btn-sm btn-accent" title="Mark every open task as completed">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>
-            <span>Mark all complete</span>
-          </button>
-          <button id="btn-tasks-scan-all" class="btn btn-sm btn-accent" title="Scan documents for new to-do items">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 21h5v-5"></path></svg>
-            <span>Scan Documents</span>
-          </button>
-        </div>
-      </div>
-
-      <form id="task-quick-add-form" class="task-quick-add-form" onsubmit="return false;">
-        <input type="text" id="task-quick-input" class="modal-input" placeholder="+ Add a task to synced 'Tasks' notebook (press Enter)...">
-        <button type="submit" id="btn-task-quick-add" class="btn btn-sm btn-primary">Add Task</button>
-      </form>
-
-      <div id="tasks-list" class="tasks-list">
-        <!-- Rendered by JS -->
-      </div>
-
-      <div class="modal-actions" style="margin-top: 1.25rem;">
-        <button id="btn-tasks-done" class="btn btn-primary">Done</button>
-      </div>
+      </details>
     </div>
-  </div>
+    <div class="tasks-heading">
+      <h1 id="tasks-page-title" tabindex="-1">Tasks</h1>
+      <span id="tasks-count-pill"></span>
+    </div>
+    <form id="task-quick-add-form" class="task-quick-add-form" aria-label="Add a task">
+      <input id="task-quick-input" type="text" placeholder="Write a task…" aria-label="New task" required>
+      <button id="btn-task-quick-add" type="submit" class="btn btn-primary">Add task</button>
+    </form>
+    <p id="task-engine-note" hidden>Tasks are read-only while the task engine is off on this server.</p>
+    <div class="tasks-filters" role="group" aria-label="Filter tasks by status">
+      <button type="button" data-task-filter="open" aria-pressed="true" class="active">Open</button>
+      <button type="button" data-task-filter="completed" aria-pressed="false">Completed</button>
+      <button type="button" data-task-filter="all" aria-pressed="false">All</button>
+    </div>
+    <span id="tasks-list-status" class="tasks-sr-only" role="status"></span>
+    <ul id="tasks-list" class="tasks-list" role="list" aria-label="Tasks"></ul>
+  </main>
 
   <!-- Settings Dedicated Page View -->
   <main id="settings-view" class="settings-view" style="display: none;">
@@ -724,6 +842,10 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path><circle cx="12" cy="12" r="3"></circle></svg>
           <span>AI Vision OCR</span>
         </a>
+        <a href="#settings-task-sync" class="settings-nav-pill">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"></polyline><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>
+          <span>Task Sync</span>
+        </a>
         <a href="#settings-mcp" class="settings-nav-pill">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"></rect><rect x="9" y="9" width="6" height="6"></rect><line x1="9" y1="1" x2="9" y2="4"></line><line x1="15" y1="1" x2="15" y2="4"></line><line x1="9" y1="20" x2="9" y2="23"></line><line x1="15" y1="20" x2="15" y2="23"></line><line x1="20" y1="9" x2="23" y2="9"></line><line x1="20" y1="14" x2="23" y2="14"></line><line x1="1" y1="9" x2="4" y2="9"></line><line x1="1" y1="14" x2="4" y2="14"></line></svg>
           <span>MCP Server</span>
@@ -739,6 +861,10 @@
         <a href="#settings-system" class="settings-nav-pill">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 21h5v-5"></path></svg>
           <span>System & Diagnostics</span>
+        </a>
+        <a href="#settings-demo" class="settings-nav-pill">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6"></path><path d="M10 3v6.5L4.5 19a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9.5V3"></path><path d="M8.5 14h7"></path></svg>
+          <span>Demo Mode</span>
         </a>
       </div>
 
@@ -794,6 +920,88 @@
             </div>
           </label>
         </div>
+
+        <!-- Accent Colour Picker (applies to both Normal UI and Experimental UI) -->
+        <div class="delivery-section accent-picker-card" style="margin-top: 1.25rem;">
+          <div class="accent-picker-header">
+            <div>
+              <strong style="font-size: 0.95rem;">Accent Colour</strong>
+              <p class="form-hint" style="margin: 0.2rem 0 0 0;">
+                Personalize buttons, active highlights, switches, and focus states across both standard and experimental views.
+              </p>
+            </div>
+            <span id="accent-active-label" class="accent-active-pill">Default</span>
+          </div>
+          <div id="accent-swatch-grid" class="accent-swatches" role="radiogroup" aria-label="Accent colour">
+            <button type="button" class="accent-swatch-btn" data-accent-preset="default" role="radio" aria-checked="true" title="Default (adapts per UI)">
+              <span class="accent-swatch-dot accent-swatch-dot--default"></span>
+              <span class="accent-swatch-name">Default</span>
+            </button>
+            <button type="button" class="accent-swatch-btn" data-accent-preset="rose" role="radio" aria-checked="false" title="Rose">
+              <span class="accent-swatch-dot" style="--swatch-dark:#FF4D94;--swatch-light:#E0006B;"></span>
+              <span class="accent-swatch-name">Rose</span>
+            </button>
+            <button type="button" class="accent-swatch-btn" data-accent-preset="cobalt" role="radio" aria-checked="false" title="Cobalt">
+              <span class="accent-swatch-dot" style="--swatch-dark:#5B9BFF;--swatch-light:#1D5CE6;"></span>
+              <span class="accent-swatch-name">Cobalt</span>
+            </button>
+            <button type="button" class="accent-swatch-btn" data-accent-preset="emerald" role="radio" aria-checked="false" title="Emerald">
+              <span class="accent-swatch-dot" style="--swatch-dark:#34D399;--swatch-light:#058A5E;"></span>
+              <span class="accent-swatch-name">Emerald</span>
+            </button>
+            <button type="button" class="accent-swatch-btn" data-accent-preset="amber" role="radio" aria-checked="false" title="Amber">
+              <span class="accent-swatch-dot" style="--swatch-dark:#FBBF24;--swatch-light:#B86B00;"></span>
+              <span class="accent-swatch-name">Amber</span>
+            </button>
+            <button type="button" class="accent-swatch-btn" data-accent-preset="violet" role="radio" aria-checked="false" title="Violet">
+              <span class="accent-swatch-dot" style="--swatch-dark:#A78BFA;--swatch-light:#6D28D9;"></span>
+              <span class="accent-swatch-name">Violet</span>
+            </button>
+            <button type="button" class="accent-swatch-btn" data-accent-preset="coral" role="radio" aria-checked="false" title="Coral">
+              <span class="accent-swatch-dot" style="--swatch-dark:#FF785A;--swatch-light:#D94126;"></span>
+              <span class="accent-swatch-name">Coral</span>
+            </button>
+            <button type="button" class="accent-swatch-btn" data-accent-preset="teal" role="radio" aria-checked="false" title="Teal">
+              <span class="accent-swatch-dot" style="--swatch-dark:#2DD4BF;--swatch-light:#0F766E;"></span>
+              <span class="accent-swatch-name">Teal</span>
+            </button>
+            <button type="button" class="accent-swatch-btn" data-accent-preset="mono" role="radio" aria-checked="false" title="Monochrome Ink">
+              <span class="accent-swatch-dot" style="--swatch-dark:#F5F4EF;--swatch-light:#181816;"></span>
+              <span class="accent-swatch-name">Ink</span>
+            </button>
+            <label class="accent-swatch-btn accent-custom-label" data-accent-preset="custom" title="Pick a custom hex colour">
+              <input type="color" id="accent-custom-input" value="#FF4D94" aria-label="Custom accent colour">
+              <span id="accent-custom-dot" class="accent-swatch-dot accent-swatch-dot--custom"></span>
+              <span class="accent-swatch-name">Custom</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Experimental Mac App UI ("Column Rules") Toggle -->
+        <div class="delivery-section mac-ui-toggle-card" style="margin-top: 1.25rem;">
+          <div class="delivery-section-header" style="border-bottom: none; padding-bottom: 0;">
+            <div style="display: flex; align-items: center; gap: 0.85rem;">
+              <div class="mac-ui-preview-swatch" aria-hidden="true">
+                <span class="swatch-col swatch-main"><span class="swatch-accent"></span></span>
+                <span class="swatch-col"></span>
+                <span class="swatch-col"></span>
+              </div>
+              <div>
+                <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                  <strong style="font-size: 0.95rem;">Experimental UI</strong>
+                </div>
+                <p class="form-hint" style="margin: 0.2rem 0 0 0;">
+                  Monochrome ground, 1px hairline column rules, square covers, Funnel Display &amp; Geist Mono typography, customizable accent, and collapsible <em>today</em> &amp; <em>tablet</em> columns.
+                </p>
+              </div>
+            </div>
+            <label class="delivery-switch-label" style="flex-shrink: 0;">
+              <input type="checkbox" id="toggle-experimental-mac-ui">
+              <span class="delivery-switch-track"></span>
+              <span class="delivery-switch-text">Enable</span>
+            </label>
+          </div>
+        </div>
       </section>
 
       <!-- Section: Reading & Navigation Gestures -->
@@ -809,6 +1017,10 @@
         </div>
 
         <div class="settings-theme-grid">
+          <label class="settings-theme-option">
+            <input type="radio" name="reader-page-turn-mode" value="scroll" id="turn-mode-scroll">
+            <div class="theme-option-box"><div class="theme-option-info"><strong>Continuous scroll</strong><span>Scroll vertically through comic and book pages.</span></div></div>
+          </label>
           <label class="settings-theme-option">
             <input type="radio" name="reader-page-turn-mode" value="swipe" id="turn-mode-swipe">
             <div class="theme-option-box">
@@ -920,6 +1132,261 @@
         <div class="settings-card-actions" style="margin-top: 1.5rem;">
           <button id="btn-settings-test" class="btn">Test Connection</button>
           <button id="btn-settings-save" class="btn btn-primary">Save OCR Settings</button>
+        </div>
+      </section>
+
+      <!-- Section 2.5: External Task Sync (Google Tasks, Todoist & Notion) -->
+      <section id="settings-task-sync" class="settings-card">
+        <div class="settings-card-header">
+          <div class="settings-card-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="9 11 12 14 22 4"></polyline>
+              <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
+            </svg>
+          </div>
+          <div>
+            <h2 class="settings-section-title">External Task Sync (Google Tasks, Todoist &amp; Notion)</h2>
+            <p class="settings-section-desc">Two-way sync external task lists into dedicated or consolidated reMarkable notebooks, and deliver handwritten <code>*</code> tasks directly to your chosen list.</p>
+          </div>
+        </div>
+
+        <!-- Master Sync Controls -->
+        <div class="ts-toolbar-row">
+          <label class="delivery-switch-label">
+            <input type="checkbox" id="ts-enabled" checked>
+            <span class="delivery-switch-track"></span>
+            <span class="delivery-switch-text">Enable background task sync</span>
+          </label>
+          <div class="ts-toolbar-right">
+            <label for="ts-interval" style="font-size: 0.82rem; color: var(--text-secondary);">Interval:</label>
+            <select id="ts-interval" class="modal-input" style="width: auto; padding: 0.35rem 0.6rem;">
+              <option value="1">Every 1 min</option>
+              <option value="2">Every 2 min</option>
+              <option value="5" selected>Every 5 min</option>
+              <option value="15">Every 15 min</option>
+              <option value="30">Every 30 min</option>
+              <option value="60">Every 60 min</option>
+            </select>
+            <button type="button" id="btn-ts-sync-now" class="btn btn-sm btn-accent">Sync Now</button>
+          </div>
+        </div>
+        <div id="ts-status-line" class="form-hint" style="margin-bottom: 1.25rem;">Not synced yet.</div>
+
+        <!-- Step 1: Providers -->
+        <h3 class="ts-subheading">1. Connected Task Apps</h3>
+        <div class="ts-providers-grid">
+          <!-- Todoist -->
+          <div class="delivery-section">
+            <div class="delivery-section-header">
+              <div style="display: flex; align-items: center; gap: 0.5rem;">
+                <strong>Todoist</strong>
+                <span id="ts-todoist-badge" class="ts-status-pill">Not connected</span>
+              </div>
+              <label class="delivery-switch-label">
+                <input type="checkbox" id="ts-todoist-enabled">
+                <span class="delivery-switch-track"></span>
+              </label>
+            </div>
+            <div class="form-group" style="margin-top: 0.85rem;">
+              <label for="ts-todoist-token" style="font-size: 0.82rem;">Personal API Token</label>
+              <input type="password" id="ts-todoist-token" class="modal-input" placeholder="Paste Todoist API token...">
+              <span class="form-hint">Settings → Integrations → Developer in Todoist.</span>
+            </div>
+            <div class="ts-btn-row">
+              <button type="button" id="btn-ts-todoist-save" class="btn btn-sm btn-primary">Save</button>
+              <button type="button" id="btn-ts-todoist-test" class="btn btn-sm">Test</button>
+              <button type="button" id="btn-ts-todoist-clear" class="btn btn-sm" style="color: var(--danger);">Disconnect</button>
+            </div>
+          </div>
+
+          <!-- Notion -->
+          <div class="delivery-section">
+            <div class="delivery-section-header">
+              <div style="display: flex; align-items: center; gap: 0.5rem;">
+                <strong>Notion</strong>
+                <span id="ts-notion-badge" class="ts-status-pill">Not connected</span>
+              </div>
+              <label class="delivery-switch-label">
+                <input type="checkbox" id="ts-notion-enabled">
+                <span class="delivery-switch-track"></span>
+              </label>
+            </div>
+            <div class="form-group" style="margin-top: 0.85rem;">
+              <label for="ts-notion-token" style="font-size: 0.82rem;">Internal Integration Token</label>
+              <input type="password" id="ts-notion-token" class="modal-input" placeholder="ntn_... or secret_...">
+              <span class="form-hint">Share your Notion task database(s) with the integration via <em>Connections</em>.</span>
+            </div>
+            <div class="ts-btn-row">
+              <button type="button" id="btn-ts-notion-save" class="btn btn-sm btn-primary">Save</button>
+              <button type="button" id="btn-ts-notion-test" class="btn btn-sm">Test</button>
+              <button type="button" id="btn-ts-notion-clear" class="btn btn-sm" style="color: var(--danger);">Disconnect</button>
+            </div>
+          </div>
+
+          <!-- Google Tasks -->
+          <div class="delivery-section ts-provider-wide">
+            <div class="delivery-section-header">
+              <div style="display: flex; align-items: center; gap: 0.5rem;">
+                <strong>Google Tasks (OAuth 2.0)</strong>
+                <span id="ts-google-badge" class="ts-status-pill">Not connected</span>
+              </div>
+              <label class="delivery-switch-label">
+                <input type="checkbox" id="ts-google-enabled">
+                <span class="delivery-switch-track"></span>
+              </label>
+            </div>
+            <div class="settings-form-grid" style="margin-top: 0.85rem;">
+              <div class="form-group">
+                <label for="ts-google-client-id" style="font-size: 0.82rem;">OAuth Client ID</label>
+                <input type="text" id="ts-google-client-id" class="modal-input" placeholder="xxxx.apps.googleusercontent.com">
+              </div>
+              <div class="form-group">
+                <label for="ts-google-client-secret" style="font-size: 0.82rem;">OAuth Client Secret</label>
+                <input type="password" id="ts-google-client-secret" class="modal-input" placeholder="GOCSPX-...">
+              </div>
+            </div>
+            <div class="form-group" style="margin-top: 0.65rem;">
+              <label for="ts-google-redirect-uri" style="font-size: 0.82rem;">Authorized Redirect URI (register this in Google Cloud Console)</label>
+              <input type="text" id="ts-google-redirect-uri" class="modal-input" placeholder="http://localhost:8099/api/task-sync/google/callback">
+            </div>
+            <div class="ts-btn-row">
+              <button type="button" id="btn-ts-google-save" class="btn btn-sm">Save Credentials</button>
+              <button type="button" id="btn-ts-google-connect" class="btn btn-sm btn-primary">Connect Google Tasks</button>
+              <button type="button" id="btn-ts-google-test" class="btn btn-sm">Test</button>
+              <button type="button" id="btn-ts-google-clear" class="btn btn-sm" style="color: var(--danger);">Disconnect</button>
+            </div>
+            <details style="margin-top: 0.75rem;">
+              <summary class="form-hint" style="cursor: pointer;">Manual OAuth code exchange (if using localhost redirect from another device)</summary>
+              <div style="display: flex; gap: 0.5rem; margin-top: 0.5rem;">
+                <input type="text" id="ts-google-manual-code" class="modal-input" placeholder="Paste authorization code or full callback URL...">
+                <button type="button" id="btn-ts-google-exchange" class="btn btn-sm">Exchange Code</button>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <!-- Step 2: Projects / Lists Table -> reMarkable Notebooks -->
+        <h3 class="ts-subheading" style="margin-top: 1.5rem;">2. Projects &amp; Lists → reMarkable Notebooks</h3>
+        <p class="form-hint" style="margin-bottom: 0.75rem;">Choose for each project or list whether to create its own notebook on your tablet (or merge it into your consolidated Tasks notebook).</p>
+
+        <div class="ts-provider-tabs" id="ts-projects-tabs">
+          <button type="button" class="ts-provider-tab active" data-provider="todoist">
+            <span class="ts-tab-dot" id="ts-tab-dot-todoist"></span>
+            <span>Todoist</span>
+            <span class="ts-tab-count" id="ts-tab-count-todoist"></span>
+          </button>
+          <button type="button" class="ts-provider-tab" data-provider="google_tasks">
+            <span class="ts-tab-dot" id="ts-tab-dot-google_tasks"></span>
+            <span>Google Tasks</span>
+            <span class="ts-tab-count" id="ts-tab-count-google_tasks"></span>
+          </button>
+          <button type="button" class="ts-provider-tab" data-provider="notion">
+            <span class="ts-tab-dot" id="ts-tab-dot-notion"></span>
+            <span>Notion</span>
+            <span class="ts-tab-count" id="ts-tab-count-notion"></span>
+          </button>
+        </div>
+
+        <div class="delivery-section ts-table-card">
+          <div class="ts-folder-bar">
+            <div class="ts-folder-toggle-group">
+              <label class="delivery-switch-label">
+                <input type="checkbox" id="ts-provider-use-folder">
+                <span class="delivery-switch-track"></span>
+                <span class="delivery-switch-text" id="ts-provider-use-folder-label">Keep all Todoist notebooks in one folder</span>
+              </label>
+              <input type="text" id="ts-provider-folder-name" class="modal-input ts-folder-input" placeholder="Todoist" style="display: none;">
+            </div>
+            <button type="button" id="btn-ts-refresh-projects" class="btn btn-sm">Refresh Lists</button>
+          </div>
+
+          <div id="ts-projects-table-wrap" class="ts-table-wrap">
+            <p class="form-hint" style="margin: 0.75rem 0;">Connect a provider above to load its projects and lists.</p>
+          </div>
+        </div>
+
+        <!-- Step 3: Consolidated Task List Sync -> External App -->
+        <h3 class="ts-subheading" style="margin-top: 1.5rem;">3. Consolidated Task List Sync</h3>
+        <div class="delivery-section">
+          <div class="delivery-section-header">
+            <div>
+              <strong style="font-size: 0.92rem;">Sync consolidated handwritten tasks (<code>*</code>) to Todoist / Google Tasks / Notion</strong>
+              <p class="form-hint" style="margin: 0.2rem 0 0 0;">Automatically deliver tasks captured or handwritten with <code>*</code> on your tablet to a chosen project or list.</p>
+            </div>
+            <label class="delivery-switch-label">
+              <input type="checkbox" id="ts-routing-enabled">
+              <span class="delivery-switch-track"></span>
+              <span class="delivery-switch-text">Enable</span>
+            </label>
+          </div>
+
+          <div id="ts-routing-body" style="margin-top: 0.9rem;">
+            <div class="settings-form-grid">
+              <div class="form-group">
+                <label for="ts-default-provider" style="font-size: 0.82rem;">Target App</label>
+                <select id="ts-default-provider" class="modal-input">
+                  <option value="todoist">Todoist</option>
+                  <option value="google_tasks">Google Tasks</option>
+                  <option value="notion">Notion</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="ts-default-list" style="font-size: 0.82rem;">Target Project / List</label>
+                <div style="display: flex; gap: 0.4rem;">
+                  <select id="ts-default-list" class="modal-input" style="flex: 1;">
+                    <option value="">Select a connected app...</option>
+                  </select>
+                  <button type="button" id="btn-ts-default-load" class="btn btn-sm" title="Reload lists">↻</button>
+                </div>
+              </div>
+            </div>
+
+            <div style="display: flex; gap: 1.25rem; flex-wrap: wrap; margin-top: 0.75rem;">
+              <label style="display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.84rem; cursor: pointer;">
+                <input type="checkbox" id="ts-routing-push-captured" checked>
+                <span>Include Quick Capture tasks</span>
+              </label>
+              <label style="display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.84rem; cursor: pointer;">
+                <input type="checkbox" id="ts-routing-push-typed" checked>
+                <span>Include typed checkbox / TODO tasks</span>
+              </label>
+            </div>
+
+            <!-- Collapsible per-notebook / per-folder overrides -->
+            <details style="margin-top: 1rem; padding-top: 0.85rem; border-top: 1px solid var(--border-color);">
+              <summary style="cursor: pointer; font-size: 0.85rem; font-weight: 500; color: var(--text-secondary);">
+                Advanced: Route specific notebooks or folders to a different list
+              </summary>
+              <p class="form-hint" style="margin: 0.45rem 0 0.65rem 0;">Override the default destination above for individual notebooks or folders.</p>
+              <div class="ts-override-add-grid">
+                <select id="ts-ov-target-type" class="modal-input">
+                  <option value="document">Notebook</option>
+                  <option value="folder">Folder</option>
+                </select>
+                <select id="ts-ov-doc-select" class="modal-input">
+                  <option value="">Select notebook or folder...</option>
+                </select>
+                <select id="ts-ov-provider" class="modal-input">
+                  <option value="todoist">Todoist</option>
+                  <option value="google_tasks">Google Tasks</option>
+                  <option value="notion">Notion</option>
+                </select>
+                <div style="display: flex; gap: 0.35rem;">
+                  <select id="ts-ov-list" class="modal-input" style="flex: 1;">
+                    <option value="">Load lists...</option>
+                  </select>
+                  <button type="button" id="btn-ts-ov-load" class="btn btn-sm">↻</button>
+                </div>
+                <button type="button" id="btn-ts-add-override" class="btn btn-sm btn-accent">+ Rule</button>
+              </div>
+              <div id="ts-overrides-container" class="ts-items-list" style="margin-top: 0.75rem;"></div>
+            </details>
+          </div>
+        </div>
+
+        <div class="settings-card-actions" style="margin-top: 1.5rem;">
+          <button type="button" id="btn-ts-save" class="btn">Save Settings</button>
+          <button type="button" id="btn-ts-save-and-sync" class="btn btn-primary">Save &amp; Sync Now</button>
         </div>
       </section>
 
@@ -1179,11 +1646,13 @@
             <div class="settings-form-group">
               <label class="checkbox-label" style="font-weight: 500;">
                 <input type="checkbox" id="delivery-newspaper-full-body" checked>
-                <span>Full Article Body (1 article per page)</span>
+                <span>Full articles (skip summary-only posts)</span>
               </label>
               <span class="form-hint" style="margin-top: 0.6rem;">Fetches complete article body with interactive tap-to-jump Table of Contents. If unchecked, delivers headline summaries only.</span>
             </div>
           </div>
+
+          <label class="checkbox-label" style="min-height: 44px;"><input type="checkbox" id="delivery-include-images" checked><span>Include article imagery (larger downloads)</span></label>
 
           <!-- RSS Feeds Manager & Directory -->
           <div class="settings-form-group" style="margin-top: 1.25rem;">
@@ -1373,70 +1842,150 @@
           </button>
         </div>
       </section>
+
+      <!-- Section 7: Demo Mode & Test Data -->
+      <section id="settings-demo" class="settings-card">
+        <div class="settings-card-header">
+          <div class="settings-card-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6"></path><path d="M10 3v6.5L4.5 19a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9.5V3"></path><path d="M8.5 14h7"></path></svg>
+          </div>
+          <div>
+            <h2 class="settings-section-title">Demo Mode &amp; Test Data</h2>
+            <p class="settings-section-desc">Populate the whole app with realistic sample folders, notebooks, books, newspapers, highlights, and tasks for demos or screenshots. Fully isolated and 100% reversible.</p>
+          </div>
+        </div>
+
+        <div id="demo-mode-card" class="delivery-section">
+          <div class="delivery-section-header" style="border-bottom: none; padding-bottom: 0;">
+            <div>
+              <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+                <strong style="font-size: 0.95rem;">Populate App with Demo Data</strong>
+                <span id="demo-mode-active-badge" class="demo-mode-badge" style="display: none;">Active · Real library paused</span>
+              </div>
+              <p id="demo-mode-summary" class="form-hint" style="margin: 0.25rem 0 0 0;">
+                Switches to an isolated sample workspace with books, sketches, annotated PDFs, highlights, and tasks. Your real library, credentials, cloud sync, and external task providers are paused and never modified.
+              </p>
+            </div>
+            <label class="delivery-switch-label" style="flex-shrink: 0;">
+              <input type="checkbox" id="toggle-demo-mode">
+              <span class="delivery-switch-track"></span>
+              <span id="toggle-demo-mode-label" class="delivery-switch-text">Enable</span>
+            </label>
+          </div>
+
+          <div id="demo-mode-actions" style="display: none; margin-top: 1rem; padding-top: 0.85rem; border-top: 1px solid var(--border); gap: 0.65rem; flex-wrap: wrap;">
+            <button id="btn-demo-reset" class="btn btn-sm">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path d="M3 3v5h5"></path></svg>
+              <span>Reset Sample Data</span>
+            </button>
+            <button id="btn-demo-exit" class="btn btn-sm btn-primary">
+              <span>Restore Real Library</span>
+            </button>
+          </div>
+        </div>
+      </section>
     </div>
   </main>
 
-  <!-- Move / Add to Folder Modal -->
-  <div id="move-folder-modal" class="modal-backdrop" style="display: none;">
-    <div class="modal modal-md">
+  <!-- Move to Folder Modal (Native <dialog>) -->
+  <dialog id="move-folder-modal" class="move-dialog" closedby="any" aria-labelledby="move-modal-title">
+    <div class="modal modal-md move-dialog-card">
       <div class="modal-header">
-        <div style="display: flex; align-items: center; gap: 0.5rem;">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-          <h2>Add to Folder</h2>
+        <div class="move-dialog-heading">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><polyline points="12 10 16 14 12 18"></polyline><line x1="8" y1="14" x2="16" y2="14"></line></svg>
+          <h1 id="move-modal-title">Move to Folder</h1>
         </div>
-        <button id="btn-move-folder-close" class="btn btn-icon" aria-label="Close">✕</button>
+        <button type="button" id="btn-move-folder-close" class="btn btn-icon" aria-label="Close">✕</button>
       </div>
 
       <div class="modal-body-content">
-        <p class="modal-hint" style="margin-bottom: 0.75rem;">
-          Choose destination for <strong id="move-modal-doc-title">Document</strong>:
+        <p class="modal-hint move-modal-summary">
+          Choose destination for <strong id="move-modal-doc-title">Document</strong>
         </p>
+        <div id="move-modal-items-preview" class="move-items-preview" hidden></div>
+        <p id="move-modal-warning" class="move-modal-warning" role="alert" hidden></p>
 
-        <!-- Quick inline create new folder -->
-        <form id="form-quick-new-folder" class="form-quick-new-folder" onsubmit="return false;" style="display: flex; gap: 0.5rem; margin-bottom: 0.75rem;">
-          <input type="text" id="input-quick-new-folder" class="modal-input" placeholder="Create new subfolder here..." style="flex: 1;">
-          <button type="submit" id="btn-quick-create-folder" class="btn btn-sm btn-accent">+ New Folder</button>
-        </form>
+        <!-- Recent destinations for fast repeated filing -->
+        <div id="move-recent-section" class="move-recent-section" hidden>
+          <span class="move-recent-label">Recent:</span>
+          <div id="move-recent-chips" class="move-recent-chips"></div>
+        </div>
 
         <!-- Search / filter folders -->
-        <input type="text" id="input-folder-search" class="modal-input" placeholder="Filter folders..." style="width: 100%; margin-bottom: 0.75rem;">
+        <label for="input-folder-search" class="sr-only">Filter destination folders</label>
+        <input type="search" id="input-folder-search" class="modal-input" placeholder="Search folders... (↑↓ to pick, Enter to move)" autocomplete="off" autofocus style="width: 100%; margin-bottom: 0.65rem;">
 
         <!-- Interactive Folder Tree -->
-        <div id="folder-tree-container" class="folder-tree-list">
+        <div id="folder-tree-container" class="folder-tree-list" role="listbox" aria-label="Destination folders">
           <!-- Populated by JavaScript -->
         </div>
+
+        <!-- Quick inline create new folder -->
+        <form id="form-quick-new-folder" class="form-quick-new-folder" action="/api/folders" method="POST" aria-label="Create folder inside destination">
+          <label for="input-quick-new-folder" class="sr-only">New folder name</label>
+          <input type="text" id="input-quick-new-folder" name="name" class="modal-input" placeholder="New folder in Home..." enterkeyhint="done">
+          <button type="submit" id="btn-quick-create-folder" class="btn btn-sm">+ New Folder</button>
+        </form>
       </div>
 
-      <div class="modal-actions" style="margin-top: 1rem;">
-        <button id="btn-move-folder-cancel" class="btn">Cancel</button>
-        <button id="btn-move-folder-submit" class="btn btn-primary" disabled>Move Here</button>
+      <div class="modal-actions move-dialog-actions">
+        <button type="button" id="btn-move-folder-cancel" class="btn">Cancel</button>
+        <button type="button" id="btn-move-folder-submit" class="btn btn-primary" disabled>Move Here</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- New Folder Modal -->
-  <div id="new-folder-modal" class="modal-backdrop" style="display: none;">
-    <div class="modal">
+  <!-- Bulk Selection Action Bar -->
+  <div id="bulk-action-bar" class="bulk-action-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="Bulk move actions" aria-controls="doc-grid" hidden>
+    <div class="bulk-bar-left" role="group" aria-label="Selection controls">
+      <label class="bulk-select-all-label" for="bulk-select-all">
+        <input type="checkbox" id="bulk-select-all" class="doc-select-checkbox">
+        <span id="bulk-selected-count" class="bulk-selected-count">0 selected</span>
+      </label>
+      <button type="button" id="btn-bulk-select-notebooks" class="btn btn-sm bulk-bar-secondary" title="Select all notebooks in this view">Select Notebooks</button>
+    </div>
+    <span role="separator" aria-orientation="vertical" class="bulk-bar-sep"></span>
+    <div class="bulk-bar-actions" role="group" aria-label="Move actions">
+      <button type="button" id="btn-bulk-move-up" class="btn btn-sm bulk-bar-secondary" hidden>Move Up</button>
+      <button type="button" id="btn-bulk-move" class="btn btn-sm btn-primary" aria-disabled="true">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><polyline points="12 10 16 14 12 18"></polyline><line x1="8" y1="14" x2="16" y2="14"></line></svg>
+        <span>Move to Folder...</span>
+      </button>
+      <button type="button" id="btn-bulk-cancel" class="btn btn-sm">Done</button>
+    </div>
+  </div>
+  <p id="bulk-status-live" class="sr-only" role="status"></p>
+
+  <!-- New Folder / Subfolder Modal (Native <dialog>) -->
+  <dialog id="new-folder-modal" class="move-dialog" closedby="any" aria-labelledby="new-folder-modal-title">
+    <div class="modal modal-md move-dialog-card">
       <div class="modal-header">
-        <h2 style="display: flex; align-items: center; gap: 0.5rem;">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-          <span>Create New Folder</span>
-        </h2>
-        <button id="btn-new-folder-close" class="btn btn-icon" aria-label="Close">✕</button>
-      </div>
-      <form id="form-new-folder" onsubmit="return false;">
-        <div class="form-group" style="margin-bottom: 1rem;">
-          <label for="input-new-folder-name"><strong>Folder Name:</strong></label>
-          <input type="text" id="input-new-folder-name" class="modal-input" placeholder="e.g. Invoices, Sketches..." required style="width: 100%; margin-top: 0.35rem;">
-          <div class="modal-hint" style="margin-top: 0.35rem;" id="new-folder-location-hint">Location: Home</div>
+        <div class="move-dialog-heading">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><line x1="12" y1="11" x2="12" y2="17"></line><line x1="9" y1="14" x2="15" y2="14"></line></svg>
+          <h1 id="new-folder-modal-title">Create New Folder</h1>
         </div>
-        <div class="modal-actions">
+        <button type="button" id="btn-new-folder-close" class="btn btn-icon" aria-label="Close">✕</button>
+      </div>
+      <form id="form-new-folder" action="/api/folders" method="POST" aria-labelledby="new-folder-modal-title" class="new-folder-form">
+        <div class="new-folder-field">
+          <label for="input-new-folder-name">Folder name <span aria-hidden="true">*</span></label>
+          <input type="text" id="input-new-folder-name" name="name" class="modal-input" placeholder="e.g. Invoices, Sketches..." required enterkeyhint="done" autocomplete="off" autofocus>
+        </div>
+        <div class="new-folder-field">
+          <label for="select-new-folder-parent">Location</label>
+          <select id="select-new-folder-parent" name="parent_id" class="modal-input">
+            <option value="">Home (Root Library)</option>
+          </select>
+          <div class="modal-hint" id="new-folder-location-hint">Location: Home</div>
+        </div>
+        <p id="new-folder-error" class="move-modal-warning" role="alert" hidden></p>
+        <div class="modal-actions move-dialog-actions">
           <button type="button" id="btn-new-folder-cancel" class="btn">Cancel</button>
           <button type="submit" id="btn-new-folder-submit" class="btn btn-primary">Create Folder</button>
         </div>
       </form>
     </div>
-  </div>
+  </dialog>
 
   <!-- Quick Capture Modal -->
   <div id="quick-capture-modal" class="modal-backdrop" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="modal-qc-title">
@@ -1551,13 +2100,33 @@
           </div>
         </button>
 
-        <button id="tray-btn-move" class="tray-action-btn">
+        <button id="tray-btn-new-subfolder" class="tray-action-btn" style="display: none;">
           <span class="tray-btn-icon">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><polyline points="12 11 12 17"></polyline><polyline points="9 14 15 14"></polyline></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><line x1="12" y1="11" x2="12" y2="17"></line><line x1="9" y1="14" x2="15" y2="14"></line></svg>
           </span>
           <div class="tray-btn-text">
-            <strong>Add to Folder</strong>
-            <span>Move to root or a nested folder</span>
+            <strong>New Subfolder</strong>
+            <span>Create a folder inside this folder</span>
+          </div>
+        </button>
+
+        <button id="tray-btn-move" class="tray-action-btn">
+          <span class="tray-btn-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><polyline points="12 10 16 14 12 18"></polyline><line x1="8" y1="14" x2="16" y2="14"></line></svg>
+          </span>
+          <div class="tray-btn-text">
+            <strong>Move to Folder</strong>
+            <span>Move to Home or any nested folder</span>
+          </div>
+        </button>
+
+        <button id="tray-btn-select" class="tray-action-btn">
+          <span class="tray-btn-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="6" height="6" rx="1"></rect><path d="m4.5 8 1.2 1.2L8 6.8"></path><line x1="13" y1="8" x2="21" y2="8"></line><rect x="3" y="13" width="6" height="6" rx="1"></rect><line x1="13" y1="16" x2="21" y2="16"></line></svg>
+          </span>
+          <div class="tray-btn-text">
+            <strong>Select Multiple</strong>
+            <span>Pick several items to move together</span>
           </div>
         </button>
 
@@ -1585,6 +2154,12 @@
       <div class="bottom-sheet-header">
         <h3 class="tray-doc-title">Reader Options</h3>
       </div>
+<form class="file-reading-form" aria-label="Reading mode for this file">
+<label for="file-reading-mobile">Reading mode for this file</label>
+<select id="file-reading-mobile" name="page_turn_mode" class="file-reading-mode modal-input">
+<option value="both">Swipe and tap</option><option value="swipe">Swipe only</option><option value="tap">Tap only</option><option value="scroll">Continuous scroll</option>
+</select><button type="submit" class="btn">Apply to this file</button>
+<p class="form-hint">Reading preferences are remembered for this file.</p></form>
       <div class="bottom-sheet-actions">
         <button id="tray-reader-fullscreen" class="tray-action-btn">
           <span class="tray-btn-icon">
@@ -1647,6 +2222,15 @@
           <div class="tray-btn-text">
             <strong id="tray-reader-cover-label">Cover Page Alone: Off</strong>
             <span>In two-page view, show the cover by itself</span>
+          </div>
+        </button>
+        <button id="tray-reader-move" class="tray-action-btn">
+          <span class="tray-btn-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path><polyline points="12 10 16 14 12 18"></polyline><line x1="8" y1="14" x2="16" y2="14"></line></svg>
+          </span>
+          <div class="tray-btn-text">
+            <strong>Move to Folder</strong>
+            <span>File this document into a folder</span>
           </div>
         </button>
         <button id="tray-reader-convert" class="tray-action-btn">
@@ -1788,6 +2372,6 @@
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="/app.js?v=20261116a"></script>
+  <script src="/app.js?v=20261209-audit-fixes"></script>
 </body>
 </html>

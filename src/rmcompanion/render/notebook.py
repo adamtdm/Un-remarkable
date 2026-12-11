@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import math
 import re
 import struct
 from typing import BinaryIO
@@ -207,10 +208,13 @@ def render_rm_to_svg(
     target_width: int | None = None,
     target_height: int | None = None,
     images: dict[str, bytes] | None = None,
+    clip_to_page: bool = False,
 ) -> str:
     """Parse .rm binary data and render complete SVG string.
 
     `images` maps pasted image file names (from the document's page folder) to their bytes.
+    When `clip_to_page` is False and `target_height` is not fixed (native notebooks), the SVG
+    height expands automatically to fit vertically scrolled infinite-canvas content.
     """
     if not isinstance(rm_data, bytes):
         rm_data = rm_data.read()
@@ -220,78 +224,66 @@ def render_rm_to_svg(
 
     # Detect paper size (defaults to Paper Pro 1620x2160 or user target)
     width = target_width or RM_PRO_WIDTH
-    height = target_height or RM_PRO_HEIGHT
+    base_height = target_height or RM_PRO_HEIGHT
 
     # Check if scene tree specifies custom paper size
     scene_info = getattr(tree, "info", None)
     if scene_info and getattr(scene_info, "paper_size", None):
         ps = scene_info.paper_size
         if isinstance(ps, (tuple, list)) and len(ps) >= 2 and ps[0] > 0 and ps[1] > 0:
-            width, height = ps[0], ps[1]
+            if not target_width:
+                width = ps[0]
+            if not target_height:
+                base_height = ps[1]
 
     half_w = width // 2
-    viewbox = f"{-half_w} 0 {width} {height}"
-
     bg_color = "#18181b" if dark_mode else "#ffffff"
     text_color = "#f4f4f5" if dark_mode else "#18181b"
 
-    out = io.StringIO()
-    out.write(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{viewbox}" width="{width}" height="{height}">\n')
+    anchor_map = build_anchor_map(tree.root_text, base_height)
+    max_y = float(base_height)
 
-    # SVG styling
-    out.write(f"""  <style>
-    text {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }}
-    .rm-plain {{ font-size: 26px; fill: {text_color}; }}
-    .rm-bold {{ font-size: 28px; font-weight: bold; fill: {text_color}; }}
-    .rm-heading {{ font-size: 42px; font-weight: bold; fill: {text_color}; }}
-    .rm-bullet {{ font-size: 26px; fill: {text_color}; }}
-    .rm-checkbox {{ font-size: 26px; fill: {text_color}; }}
-  </style>\n""")
-
-    if include_background:
-        out.write(f'  <rect x="{-half_w}" y="0" width="{width}" height="{height}" fill="{bg_color}"/>\n')
-
-    anchor_map = build_anchor_map(tree.root_text, height)
-
-    # 1. Render typed text
+    # 1. Render typed text into buffer first so we can measure vertical extent
+    typed_buf = io.StringIO()
     if tree.root_text is not None:
         try:
             doc = TextDocument.from_scene_item(tree.root_text)
             y_offset = float(tree.root_text.pos_y + TEXT_TOP_Y)
             text_x = float(tree.root_text.pos_x)
 
-            out.write('  <g class="rm-typed-text">\n')
+            typed_buf.write('  <g class="rm-typed-text">\n')
             for p in doc.contents:
                 y_offset += LINE_HEIGHTS.get(p.style.value, 70)
                 raw_str = str(p).strip()
                 if not raw_str:
                     continue
+                max_y = max(max_y, y_offset + 60.0)
 
                 escaped = escape(raw_str)
 
                 if p.style.value == si.ParagraphStyle.HEADING:
-                    out.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-heading">{escaped}</text>\n')
+                    typed_buf.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-heading">{escaped}</text>\n')
                 elif p.style.value == si.ParagraphStyle.BOLD:
-                    out.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-bold">{escaped}</text>\n')
+                    typed_buf.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-bold">{escaped}</text>\n')
                 elif p.style.value in (si.ParagraphStyle.BULLET, si.ParagraphStyle.BULLET2):
-                    out.write(f'    <circle cx="{text_x - 20:.1f}" cy="{y_offset - 8:.1f}" r="4" fill="{text_color}"/>\n')
-                    out.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-bullet">{escaped}</text>\n')
+                    typed_buf.write(f'    <circle cx="{text_x - 20:.1f}" cy="{y_offset - 8:.1f}" r="4" fill="{text_color}"/>\n')
+                    typed_buf.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-bullet">{escaped}</text>\n')
                 elif p.style.value == si.ParagraphStyle.CHECKBOX:
                     # Unchecked box
-                    out.write(f'    <rect x="{text_x - 30:.1f}" y="{y_offset - 20:.1f}" width="18" height="18" rx="3" fill="none" stroke="{text_color}" stroke-width="2"/>\n')
-                    out.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-checkbox">{escaped}</text>\n')
+                    typed_buf.write(f'    <rect x="{text_x - 30:.1f}" y="{y_offset - 20:.1f}" width="18" height="18" rx="3" fill="none" stroke="{text_color}" stroke-width="2"/>\n')
+                    typed_buf.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-checkbox">{escaped}</text>\n')
                 elif p.style.value == si.ParagraphStyle.CHECKBOX_CHECKED:
                     # Checked box
-                    out.write(f'    <rect x="{text_x - 30:.1f}" y="{y_offset - 20:.1f}" width="18" height="18" rx="3" fill="none" stroke="{text_color}" stroke-width="2"/>\n')
-                    out.write(f'    <path d="M {text_x - 27:.1f} {y_offset - 11:.1f} L {text_x - 22:.1f} {y_offset - 6:.1f} L {text_x - 15:.1f} {y_offset - 16:.1f}" fill="none" stroke="{text_color}" stroke-width="2.5" stroke-linecap="round"/>\n')
-                    out.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-checkbox" text-decoration="line-through">{escaped}</text>\n')
+                    typed_buf.write(f'    <rect x="{text_x - 30:.1f}" y="{y_offset - 20:.1f}" width="18" height="18" rx="3" fill="none" stroke="{text_color}" stroke-width="2"/>\n')
+                    typed_buf.write(f'    <path d="M {text_x - 27:.1f} {y_offset - 11:.1f} L {text_x - 22:.1f} {y_offset - 6:.1f} L {text_x - 15:.1f} {y_offset - 16:.1f}" fill="none" stroke="{text_color}" stroke-width="2.5" stroke-linecap="round"/>\n')
+                    typed_buf.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-checkbox" text-decoration="line-through">{escaped}</text>\n')
                 else:
-                    out.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-plain">{escaped}</text>\n')
-            out.write('  </g>\n')
+                    typed_buf.write(f'    <text x="{text_x:.1f}" y="{y_offset:.1f}" class="rm-plain">{escaped}</text>\n')
+            typed_buf.write('  </g>\n')
         except Exception as e:
             logger.warning("Error rendering typed text: %s", e)
 
-    # 2. Render stroke ink (into a buffer, so pasted images can go underneath it)
+    # 2. Render stroke ink (into a buffer, so pasted images can go underneath it and max_y is measured)
     ink = io.StringIO()
     group_offsets: dict[CrdtId, tuple[float, float]] = {}
 
@@ -309,6 +301,7 @@ def render_rm_to_svg(
                 draw_line(child, total_ax, total_ay)
 
     def draw_line(line: si.Line, ax: float, ay: float) -> None:
+        nonlocal max_y
         if not line.points:
             return
 
@@ -325,6 +318,9 @@ def render_rm_to_svg(
 
         blend_style = f"mix-blend-mode:{pen.mix_blend_mode};" if pen.mix_blend_mode != "normal" else ""
         points = line.points
+        for p in points:
+            max_y = max(max_y, p.y + ay)
+
         seg_len = pen.segment_length
 
         # Split into segments according to pen sensitivity
@@ -348,23 +344,49 @@ def render_rm_to_svg(
     draw_group(tree.root, 0.0, 0.0)
 
     # 3. Pasted images, then the ink drawn over them
+    images_buf = io.StringIO()
     for img in page_images:
         data = images.get(img["file"]) if images else None
         if not data:
             continue
         ax, ay = group_offsets.get(img["parent"], (0.0, 0.0))
+        img_bottom = img["y"] + ay + img["h"]
+        max_y = max(max_y, img_bottom)
         if dark_mode:
             try:
                 data = _dark_image(data)
             except Exception as e:
                 logger.warning("Could not darken pasted image %s: %s", img["file"], e)
         mime = "image/jpeg" if data.startswith(b"\xff\xd8") else "image/png"
-        out.write(
+        images_buf.write(
             f'  <image href="data:{mime};base64,{base64.b64encode(data).decode("ascii")}" '
             f'x="{img["x"] + ax:.1f}" y="{img["y"] + ay:.1f}" width="{img["w"]:.1f}" height="{img["h"]:.1f}" '
             f'preserveAspectRatio="none"/>\n'
         )
 
+    height = base_height
+    if not clip_to_page and target_height is None and max_y > base_height:
+        height = math.ceil(max_y + 120)
+
+    viewbox = f"{-half_w} 0 {width} {height}"
+    out = io.StringIO()
+    out.write(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{viewbox}" width="{width}" height="{height}">\n')
+
+    # SVG styling
+    out.write(f"""  <style>
+    text {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }}
+    .rm-plain {{ font-size: 26px; fill: {text_color}; }}
+    .rm-bold {{ font-size: 28px; font-weight: bold; fill: {text_color}; }}
+    .rm-heading {{ font-size: 42px; font-weight: bold; fill: {text_color}; }}
+    .rm-bullet {{ font-size: 26px; fill: {text_color}; }}
+    .rm-checkbox {{ font-size: 26px; fill: {text_color}; }}
+  </style>\n""")
+
+    if include_background:
+        out.write(f'  <rect x="{-half_w}" y="0" width="{width}" height="{height}" fill="{bg_color}"/>\n')
+
+    out.write(typed_buf.getvalue())
+    out.write(images_buf.getvalue())
     out.write('  <g class="rm-drawing">\n')
     out.write(ink.getvalue())
     out.write('  </g>\n')

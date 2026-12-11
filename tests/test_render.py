@@ -248,3 +248,44 @@ def test_highlights_are_read_from_pages(tmp_path):
     assert found and all(h["page"] == 1 and h["text"] and h["color"].startswith("rgba(") for h in found)
     md = highlights_markdown([("Wiki", found)])
     assert md.startswith("# Highlights\n\n## Wiki") and "— page 2" in md
+
+
+def test_tall_scrolled_notebook_page_expands_svg_height():
+    """Infinite-scroll notebook pages with strokes or text below y=2160 expand the SVG height automatically."""
+    import io
+    import re
+
+    import rmscene
+    from rmscene import scene_items as si
+    from rmscene.scene_stream import SceneLineItemBlock
+
+    # Take a real v6 .rm fixture and extend a stroke down to y >= 5000 (simulating infinite vertical scroll)
+    raw = (SAMPLE_DIR / "Lines_v2.rm").read_bytes()
+    blocks = list(rmscene.read_blocks(io.BytesIO(raw)))
+    shifted = False
+    for b in blocks:
+        if isinstance(b, SceneLineItemBlock) and isinstance(b.item.value, si.Line) and b.item.value.points:
+            b.item.value.points = [
+                si.Point(x=p.x, y=p.y + 4500.0, speed=p.speed, width=p.width, direction=p.direction, pressure=p.pressure)
+                for p in b.item.value.points
+            ]
+            shifted = True
+            break
+    assert shifted
+
+    buf = io.BytesIO()
+    rmscene.write_blocks(buf, blocks)
+    rm_bytes = buf.getvalue()
+
+    svg_full = render_rm_to_svg(rm_bytes, dark_mode=False)
+    m_full = re.search(r'viewBox="(-?\d+) 0 (\d+) (\d+)"', svg_full)
+    assert m_full is not None
+    full_height = int(m_full.group(3))
+    assert full_height > 4600, f"Expected expanded SVG height > 4600, got {full_height}"
+    assert f'height="{full_height}"' in svg_full
+
+    # Thumbnail mode clips to the standard page height so cover previews stay 3:4
+    svg_thumb = render_rm_to_svg(rm_bytes, dark_mode=False, clip_to_page=True)
+    m_thumb = re.search(r'viewBox="(-?\d+) 0 (\d+) (\d+)"', svg_thumb)
+    assert m_thumb is not None
+    assert int(m_thumb.group(3)) == 2160

@@ -26,6 +26,7 @@ def test_delivery_settings_defaults():
     settings = DeliverySettings()
     assert settings.news_enabled is False
     assert settings.news_folder == "Daily News"
+    assert settings.news_include_images is True
     assert settings.puzzles_enabled is False
     assert settings.puzzles_folder == "Puzzles"
     assert len(settings.news_rss_feeds) > 0
@@ -213,7 +214,7 @@ async def test_article_extractor():
 
     with patch("httpx.AsyncClient.get") as mock_get:
         req = httpx.Request("GET", "https://example.com/article1")
-        mock_get.return_value = httpx.Response(200, text=sample_article_html, request=req)
+        mock_get.return_value = httpx.Response(200, text=sample_article_html.replace("</article>", "<p>" + "Substantive research findings and observations. " * 40 + "</p></article>"), request=req)
         async with httpx.AsyncClient() as client:
             res = await extract_article_content(
                 client=client,
@@ -307,3 +308,93 @@ async def test_sectioned_newspaper_with_toc_and_jump_links():
         assert len(p2_links) >= 1
         assert p2_links[0]["page"] == 0
 
+
+
+@pytest.mark.asyncio
+async def test_large_digest_preserves_text_and_index_links():
+    article = {
+        'title': 'Complete article', 'source': 'Example',
+        'category': 'Technology & Computing', 'url': 'https://example.com',
+        'reading_time_min': 10, 'is_full_text': True,
+        'paragraphs': [{'type': 'p', 'text': 'Long paragraph with useful details. ' * 700 + 'ENDMARKER'}],
+    }
+    with patch.object(DailyNewspaperGenerator, '_fetch_all_feeds', return_value=[{}]), \
+         patch.object(DailyNewspaperGenerator, '_fetch_full_articles', return_value=[article] * 17):
+        data, _ = await DailyNewspaperGenerator.generate_digest(
+            ['https://example.com/rss'], include_weather=False, include_wikipedia=False,
+            device='rm2')
+    with pymupdf.open(stream=data, filetype='pdf') as doc:
+        assert sum(page.get_text().count('ENDMARKER') for page in doc) == 17
+        links = [link for page in list(doc)[:3] for link in page.get_links()]
+        assert len(links) == 17
+        assert all('Complete article' in doc[link['page']].get_text() for link in links)
+
+
+@pytest.mark.asyncio
+async def test_article_extractor_prioritizes_og_image_and_filters_icons():
+    import httpx
+
+    from rmcompanion.delivery.article_extractor import extract_article_content
+
+    sample_html = (
+        "<!DOCTYPE html><html><head>"
+        '<meta property="og:image" content="https://cdn.example.com/hero.jpg">'
+        "</head><body><article>"
+        '<img src="/images/site-logo.png">'
+        '<img src="/images/photo-inline.jpg">'
+        "<p>" + "Detailed scientific reporting on deep ocean thermal vents. " * 25 + "</p>"
+        "<p>" + "Additional expedition observations from autonomous submersibles. " * 25 + "</p>"
+        "</article></body></html>"
+    )
+
+    with patch("httpx.AsyncClient.get") as mock_get:
+        req = httpx.Request("GET", "https://example.com/story")
+        mock_get.return_value = httpx.Response(200, text=sample_html, request=req)
+        async with httpx.AsyncClient() as client:
+            res = await extract_article_content(
+                client=client,
+                url="https://example.com/story",
+                rss_title="Ocean Vents",
+                source="Nature",
+                rss_images=["https://cdn.example.com/rss-fallback.jpg"],
+            )
+            assert res["is_full_text"] is True
+            assert res["images"][0] == "https://cdn.example.com/hero.jpg"
+            assert "https://example.com/images/photo-inline.jpg" in res["images"]
+            assert "https://cdn.example.com/rss-fallback.jpg" in res["images"]
+            assert not any("site-logo" in u for u in res["images"])
+
+
+@pytest.mark.asyncio
+async def test_broadsheet_embeds_custom_fonts_and_handles_no_image_fallback():
+    article = {
+        "title": "Typographic Fallback Lead Story",
+        "source": "The Guardian",
+        "category": "Culture & Longform Essays",
+        "url": "https://example.com/culture",
+        "reading_time_min": 4,
+        "word_count": 760,
+        "paragraphs": [
+            {"type": "p", "text": "Designers are rediscovering nineteenth-century print broadsheets for calm daily reading."},
+            {"type": "quote", "text": "Good typography disappears until you notice how effortlessly you finished the page."},
+        ],
+        "is_full_text": True,
+    }
+    with patch.object(DailyNewspaperGenerator, "_fetch_all_feeds", new_callable=AsyncMock, return_value=[{}]), \
+         patch.object(DailyNewspaperGenerator, "_fetch_full_articles", new_callable=AsyncMock, return_value=[article]), \
+         patch.object(DailyNewspaperGenerator, "_fetch_weather", new_callable=AsyncMock, return_value="London: 14°C"), \
+         patch.object(DailyNewspaperGenerator, "_fetch_wikipedia", new_callable=AsyncMock, return_value=(None, [])):
+        pdf_bytes, _ = await DailyNewspaperGenerator.generate_digest(
+            rss_feeds=["https://example.com/rss"],
+            device="paper_pro",
+            target_date=datetime.date(2026, 12, 1),
+        )
+
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        assert len(doc) == 2
+        front_fonts = " ".join(f[3] for f in doc[0].get_fonts())
+        assert "UnifrakturMaguntia" in front_fonts
+        assert "Gloock" in front_fonts
+        assert "Newsreader" in front_fonts
+        assert "CHRONICLE" in doc[0].get_text()
+        assert "Typographic Fallback Lead Story" in doc[1].get_text()

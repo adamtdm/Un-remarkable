@@ -20,6 +20,7 @@ from rmcompanion.cloud.client import RMCloudClient
 from rmcompanion.config import Settings, get_settings
 from rmcompanion.converter.engine import ConverterEngine
 from rmcompanion.delivery.manager import DeliveryManager
+from rmcompanion.demo import DemoManager
 from rmcompanion.editor.notebook_editor import NotebookEditor
 from rmcompanion.index.text_indexer import TextIndexer
 from rmcompanion.intelligence.provider import get_vision_provider
@@ -29,6 +30,8 @@ from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
 from rmcompanion.store.db import Database
 from rmcompanion.sync.engine import SyncEngine
+from rmcompanion.task_role import task_role_lock
+from rmcompanion.tasks.sync_service import TaskSyncService
 from rmcompanion.web.api import get_router
 
 logger = logging.getLogger(__name__)
@@ -102,15 +105,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     sync_engine.delivery_manager = delivery_manager
 
+    task_sync_service = TaskSyncService(
+        db=db,
+        editor=notebook_editor,
+        sync_engine=sync_engine,
+        task_extractor=task_extractor,
+        settings=app_settings,
+    )
+    sync_engine.task_sync_service = task_sync_service
+
     async def consolidate_tasks(changed_pages: dict[str, list[int]]) -> None:
-        """After a sync, look for * tasks on the pages that changed and refresh the Tasks notebook."""
-        before = {t["id"] for t in db.list_tasks(status="open")}
-        for doc_id, page_idxs in changed_pages.items():
-            await task_extractor.scan_document_for_tasks(doc_id, page_idxs)
-        if {t["id"] for t in db.list_tasks(status="open")} != before:
-            sync_engine.refresh_tasks_notebook(notebook_editor)
+        """After a sync, process changed pages: detect cross-outs on synced task notebooks,
+        extract * tasks on normal notebooks, deliver to external providers, and refresh tablet notebooks.
+        """
+        with task_role_lock(db):
+            if not db.task_engine_enabled:
+                return
+            generated_ids = task_sync_service.get_generated_notebook_ids()
+            for doc_id, page_idxs in changed_pages.items():
+                if doc_id in generated_ids:
+                    await task_sync_service.handle_generated_notebook_strokes(doc_id, page_idxs)
+                else:
+                    await task_extractor.scan_document_for_tasks(doc_id, page_idxs)
+            await task_sync_service.flush_pending_external_actions()
+            await task_sync_service.push_pending_handwritten_tasks()
+            await task_sync_service.rebuild_task_notebooks()
 
     sync_engine.on_pages_changed = consolidate_tasks
+
+    demo_manager = DemoManager(
+        db=db,
+        blob_store=blob_store,
+        exporter=exporter,
+        sync_engine=sync_engine,
+        settings=app_settings,
+    )
+    # If Demo Mode was left active before restart, enter isolated Demo Mode before background sync starts
+    demo_manager.restore_if_active()
 
     # Initialize MCP Server
     mcp_server = create_mcp_server(
@@ -120,6 +151,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         sync_engine=sync_engine,
         task_extractor=task_extractor,
         notebook_editor=notebook_editor,
+        task_sync_service=task_sync_service,
         settings=app_settings,
     )
 
@@ -136,6 +168,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with mcp_server.session_manager.run():
             yield
         sync_engine.stop()
+        await client.close()
         logger.info("reMarkable Companion stopped")
 
     app = FastAPI(
@@ -156,6 +189,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.task_extractor = task_extractor
     app.state.notebook_editor = notebook_editor
     app.state.delivery_manager = delivery_manager
+    app.state.task_sync_service = task_sync_service
+    app.state.demo_manager = demo_manager
 
     # No CORS middleware on purpose: the UI is same-origin, and allowing other origins
     # would let any website you visit read and delete your library.
@@ -174,6 +209,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         notebook_editor=notebook_editor,
         settings=app_settings,
         delivery_manager=delivery_manager,
+        task_sync_service=task_sync_service,
+        demo_manager=demo_manager,
     )
     app.include_router(api_router)
 
@@ -193,6 +230,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     class CacheBustingStaticFiles(StaticFiles):
         async def get_response(self, path: str, scope: Any) -> Response:
+            if path.rstrip("/") == "tasks":
+                path = "index.html"
             response = await super().get_response(path, scope)
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
             response.headers["Pragma"] = "no-cache"

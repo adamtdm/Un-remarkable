@@ -52,9 +52,10 @@ class MockCloudTransport(httpx.AsyncBaseTransport):
                 },
             )
 
-        # Uploads: blobs and root updates (used by push_local_notebook)
+        # Uploads: blobs and root updates (used by push_local_notebook & remote moves)
         if request.method == "PUT" and "/sync/v3/files/" in url_str:
-            self.put_blob(request.content)
+            blob_hash = url_str.split("/sync/v3/files/")[-1].split("?")[0]
+            self.blobs[blob_hash] = request.content
             return httpx.Response(200)
         if request.method == "PUT" and "/sync/v3/root" in url_str:
             body = json.loads(request.content)
@@ -215,6 +216,38 @@ async def test_tasks_notebook_updates_in_place_and_changed_pages_reported(tmp_pa
     assert [e.doc_id for e in entries].count(first["id"]) == 1
     assert len(entries) == 2  # the original document plus Tasks
 
+    doc_id = first["id"]
+    doc_entry = next(e for e in entries if e.doc_id == doc_id)
+    files, _, _ = await client.get_doc_index(doc_entry.hash, doc_id)
+    content = json.loads(mock_cloud.blobs[next(e.hash for e in files if e.doc_id.endswith(".content"))])
+    before = [p for p in content["cPages"]["pages"] if p.get("deleted", {}).get("value")]
+    assert len(before) == 1
+    active, = content["pages"]
+    assert {e.doc_id for e in files if e.doc_id.endswith(".rm")} == {f"{doc_id}/{active}.rm"}
+
+    # Emulate an offline tablet publishing a page removal before our next upload.
+    for page in content["cPages"]["pages"]:
+        if page["id"] == active:
+            page["deleted"] = {"timestamp": "1:100", "value": 1}
+    changed_content = json.dumps(content).encode()
+    changed_hash = mock_cloud.put_blob(changed_content)
+    for i, file in enumerate(files):
+        if file.doc_id.endswith(".content"):
+            files[i] = Entry(changed_hash, "0", file.doc_id, 0, len(changed_content))
+    changed_doc = format_index(files, schema="4", doc_id=doc_id).encode()
+    tablet_doc_hash = mock_cloud.put_blob(changed_doc)
+    tablet_entries = [Entry(tablet_doc_hash, e.type, doc_id, len(files), e.size) if e.doc_id == doc_id else e
+                      for e in entries]
+    tablet_root = mock_cloud.put_blob(format_index(tablet_entries, schema="4").encode())
+    mock_cloud.root_hash = tablet_root
+    assert not await engine.push_local_notebook(doc_id)
+    assert mock_cloud.root_hash == tablet_root
+    await engine.sync_once()
+    assert db.get_document(doc_id)["pages"] == []
+    editor.sync_tasks_to_notebook()
+    assert active not in [p["page_id"] for p in db.get_document(doc_id)["pages"]]
+    assert await engine.push_local_notebook(doc_id)
+
     # Folders are written in the same v4 index format the tablet uses.
     assert await engine.create_remote_folder("folder-uuid", "Inbox")
     entries, _, _ = await client.get_root_index(mock_cloud.root_hash)
@@ -249,5 +282,51 @@ async def test_tasks_notebook_updates_in_place_and_changed_pages_reported(tmp_pa
         await task
     changed = {k: v for r in reported for k, v in r.items()}
     assert changed.get(doc_id) == [0]
+
+    await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_move_remote_documents_single_root_commit(tmp_path, mock_cloud):
+    """Bulk remote moves must update all documents in a single cloud root generation bump."""
+    settings = Settings(data_dir=tmp_path)
+    db = Database(settings=settings)
+    blob_store = BlobStore(settings=settings)
+    auth = AuthManager(settings=settings)
+    auth.tokens = AuthTokens(device_token="dev", user_token="user")
+
+    http_client = httpx.AsyncClient(transport=mock_cloud)
+    client = RMCloudClient(auth=auth, settings=settings, http_client=http_client)
+    engine = SyncEngine(client=client, db=db, blob_store=blob_store, auth=auth, settings=settings)
+
+    from rmcompanion.editor.notebook_editor import NotebookEditor
+
+    editor = NotebookEditor(db=db, blob_store=blob_store)
+    assert await engine.create_remote_folder("folder-dest", "Archive")
+
+    nb1 = editor.create_notebook(title="Meeting 1", initial_text="One")
+    nb2 = editor.create_notebook(title="Meeting 2", initial_text="Two")
+    assert await engine.push_local_notebook(nb1["id"])
+    assert await engine.push_local_notebook(nb2["id"])
+
+    gen_before = mock_cloud.generation
+    res = await engine.move_remote_documents([
+        ("test-doc-uuid", "folder-dest"),
+        (nb1["id"], "folder-dest"),
+        (nb2["id"], "folder-dest"),
+    ])
+    assert set(res["moved"]) == {"test-doc-uuid", nb1["id"], nb2["id"]}
+    assert mock_cloud.generation == gen_before + 1
+    # Must not stamp last_root_hash so concurrent tablet edits in that root aren't skipped
+    assert db.get_state("last_root_hash", "") != mock_cloud.root_hash
+
+    # Confirm every moved document's cloud .metadata now points to folder-dest
+    entries, _, _ = await client.get_root_index(mock_cloud.root_hash)
+    for did in ("test-doc-uuid", nb1["id"], nb2["id"]):
+        entry = next(e for e in entries if e.doc_id == did)
+        files, _, _ = await client.get_doc_index(entry.hash, did)
+        meta_entry = next(f for f in files if f.doc_id.endswith(".metadata"))
+        meta = json.loads(mock_cloud.blobs[meta_entry.hash].decode("utf-8"))
+        assert meta["parent"] == "folder-dest"
 
     await http_client.aclose()

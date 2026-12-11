@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import time
 import uuid
 from typing import Any
@@ -23,6 +24,7 @@ from rmcompanion.intelligence.task_extractor import (
 )
 from rmcompanion.store.blob_store import BlobStore
 from rmcompanion.store.db import Database
+from rmcompanion.task_rules import GENERATED_TASK_TAG
 
 logger = logging.getLogger(__name__)
 
@@ -39,43 +41,135 @@ def page_order_key(idx: int) -> str:
 # Typed lines that fit on one tablet page with room for long tasks to wrap.
 TASK_PAGE_LINES = 18
 
+_PROVIDER_GROUP_NAMES = {
+    "google_tasks": "Google Tasks",
+    "todoist": "Todoist",
+    "notion": "Notion",
+}
 
-def layout_task_pages(title: str, tasks: list[dict[str, Any]], max_lines: int = TASK_PAGE_LINES) -> list[str]:
-    """Lay out open tasks as typed-text pages, grouped under the notebook each came from.
+
+def _task_source_group(t: dict[str, Any], default_group: str | None = None) -> str:
+    if default_group is not None:
+        return t.get("doc_name") or default_group
+    ext_provider = t.get("external_provider") or ""
+    ext_list = t.get("external_list_name") or ""
+    if ext_provider and ext_list:
+        return f"{_PROVIDER_GROUP_NAMES.get(ext_provider, ext_provider)} · {ext_list}"
+    if ext_list:
+        return str(ext_list)
+    return t.get("doc_name") or "Captured"
+
+
+# Recently completed tasks stay visible as [x] on the tablet for this window (capped)
+# so checking a task off visibly stays checked off without bloating old pages.
+RECENT_COMPLETED_DAYS = 7
+MAX_COMPLETED_PER_NOTEBOOK = 25
+
+
+def select_tasks_for_notebook(
+    tasks: list[dict[str, Any]],
+    *,
+    recent_completed_days: int = RECENT_COMPLETED_DAYS,
+    max_completed: int = MAX_COMPLETED_PER_NOTEBOOK,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Keep all open tasks plus recently completed tasks (newest first, capped) for tablet rendering."""
+    ts_now = time.time() if now is None else now
+    cutoff = ts_now - (recent_completed_days * 86400)
+    open_items = [t for t in tasks if t.get("status") == "open"]
+    done_items = [
+        t
+        for t in tasks
+        if t.get("status") == "completed"
+        and (t.get("completed_at") or t.get("updated_at") or 0.0) >= cutoff
+    ]
+    done_items.sort(key=lambda t: float(t.get("completed_at") or t.get("updated_at") or 0.0), reverse=True)
+    return open_items + done_items[:max_completed]
+
+
+def layout_task_pages(
+    title: str,
+    tasks: list[dict[str, Any]],
+    max_lines: int = TASK_PAGE_LINES,
+    default_group: str | None = None,
+    printed_ids: list[list[str]] | None = None,
+) -> list[str]:
+    """Lay out open ([ ]) and completed ([x]) tasks as typed-text pages, grouped by source/list.
 
     A group that runs past the end of a page continues on the next page under a repeated heading.
+    When default_group is provided (dedicated list notebook), flat items without a source notebook
+    are rendered directly without repeating the notebook title as a heading.
     """
-    def _key(t: dict[str, Any]) -> tuple[int, str, float]:
-        name = t.get("doc_name") or ""
-        return (0 if not name else 1, name.lower(), t.get("created_at") or 0.0)
+    visible_tasks = [t for t in tasks if t.get("status", "open") != "deleted"]
+
+    def _key(t: dict[str, Any]) -> tuple[int, str, int, float]:
+        group = _task_source_group(t, default_group=default_group)
+        if default_group is not None:
+            priority = 0 if group == default_group else 1
+        else:
+            priority = 0 if group == "Captured" else (2 if t.get("sync_source") == "external" else 1)
+        status_rank = 1 if t.get("status") == "completed" else 0
+        return (priority, group.lower(), status_rank, float(t.get("created_at") or 0.0))
 
     pages: list[list[str]] = [[]]
+    if printed_ids is not None:
+        printed_ids.append([])
     last_source: str | None = None
-    for t in sorted(tasks, key=_key):
-        source = t.get("doc_name") or "Captured"
+    for t in sorted(visible_tasks, key=_key):
+        source = _task_source_group(t, default_group=default_group)
+        omit_heading = default_group is not None and source == default_group
         page = pages[-1]
-        new_group = source != last_source or not page
+        new_group = not omit_heading and (source != last_source or not page)
         needed = 1 + (1 if new_group else 0) + (1 if new_group and page else 0)
         if page and len(page) + needed > max_lines:
             pages.append([])
+            if printed_ids is not None:
+                printed_ids.append([])
             page = pages[-1]
-            new_group = True
+            new_group = not omit_heading
         if new_group:
             if page:
                 page.append("")
             page.append(source)
-        page.append(f"[ ] {t.get('clean_text', '')}")
+        box = "[x]" if t.get("status") == "completed" else "[ ]"
+        page.append(f"{box} {t.get('clean_text', '')}")
+        if printed_ids is not None:
+            printed_ids[-1].append(t["id"])
         last_source = source
 
-    if not tasks:
+    open_count = sum(1 for t in visible_tasks if t.get("status", "open") == "open")
+    done_count = sum(1 for t in visible_tasks if t.get("status") == "completed")
+    if not visible_tasks:
         pages[0].append("No open tasks.")
+    count_summary = f"{open_count} open · {done_count} done" if done_count else f"{open_count} open"
     return [
-        f"{title} - {len(tasks)} open - page {i}/{len(pages)}\n\n" + "\n".join(lines)
+        f"{title} - {count_summary} - page {i}/{len(pages)}\n\n" + "\n".join(lines)
         for i, lines in enumerate(pages, 1)
     ]
 
 
-def extract_page_typed_text(rm_bytes: bytes) -> str:
+def has_handwriting_strokes(rm_bytes: bytes) -> bool:
+    """Return True if a .rm v6 binary file contains at least one pen stroke (not just typed text)."""
+    if not rm_bytes or not rm_bytes.startswith(b"reMarkable .lines file, version=6"):
+        return False
+    try:
+        tree = rmscene.read_tree(io.BytesIO(rm_bytes))
+    except Exception:
+        return False
+
+    def _walk(group: si.Group) -> bool:
+        for child_id in group.children:
+            child = group.children[child_id]
+            if isinstance(child, si.Line) and child.points:
+                return True
+            if isinstance(child, si.Group) and _walk(child):
+                return True
+        return False
+
+    return _walk(tree.root)
+
+
+def extract_page_typed_text(rm_bytes: bytes, *, include_markers: bool = False) -> str:
     """Extract plain typed text from a .rm v6 binary file."""
     if not rm_bytes or not rm_bytes.startswith(b"reMarkable .lines file, version=6"):
         return ""
@@ -83,7 +177,12 @@ def extract_page_typed_text(rm_bytes: bytes) -> str:
         tree = rmscene.read_tree(io.BytesIO(rm_bytes))
         if tree.root_text is not None:
             doc = TextDocument.from_scene_item(tree.root_text)
-            return "\n".join("".join(s.s for s in p.contents) for p in doc.contents)
+            markers = {si.ParagraphStyle.BULLET: "- ", si.ParagraphStyle.BULLET2: "- ",
+                       si.ParagraphStyle.CHECKBOX: "[ ] ", si.ParagraphStyle.CHECKBOX_CHECKED: "[x] "}
+            return "\n".join(
+                (markers.get(p.style.value, "") if include_markers else "") + "".join(s.s for s in p.contents)
+                for p in doc.contents
+            )
     except Exception as exc:
         logger.debug("Failed to extract typed text from rm bytes: %s", exc)
     return ""
@@ -165,6 +264,112 @@ class NotebookEditor:
         self.blob_store = blob_store
         self.task_extractor = task_extractor
 
+    def task_page_layout_current(self, doc: dict[str, Any] | None) -> bool:
+        if not doc:
+            return False
+        manifest = json.loads(self.db.get_state(f"task_page_manifest:{doc['id']}", "{}"))
+        pages = [p["page_id"] for p in doc["pages"] if not p["deleted"]]
+        files = {f["file_id"] for f in doc["files"]}
+        return pages == manifest.get("active") and all(f"{doc['id']}/{p}.rm" in files for p in pages)
+
+    def _legacy_task_page_ids(self, doc_id: str, active: set[str]) -> set[str]:
+        """Recover explicit deletions and old server prints once, including pre-tag notebooks."""
+        with self.db.connect() as conn:
+            removed = {r[0] for r in conn.execute("""
+                SELECT DISTINCT p.page_id FROM document_versions v JOIN document_pages p USING (doc_hash)
+                WHERE v.doc_id = ? AND p.deleted = 1
+            """, (doc_id,))}
+            versions = conn.execute("""
+                SELECT DISTINCT f.blob_hash, v.doc_hash FROM document_versions v
+                JOIN document_files f USING (doc_hash) WHERE v.doc_id = ? AND f.file_id = ?
+            """, (doc_id, f"{doc_id}.content"))
+            for content_hash, doc_hash in versions:
+                if not self.blob_store.has(content_hash):
+                    continue
+                content = json.loads(self.blob_store.get(content_hash))
+                ids = content.get("pages") or []
+                if not ids or ids != [p.get("id") for p in content.get("cPages", {}).get("pages", [])]:
+                    continue
+                # The legacy writer listed pages in both formats. Confirm its printed
+                # heading before treating a historical notebook as generated output.
+                first = conn.execute("SELECT blob_hash FROM document_files WHERE doc_hash=? AND file_id=?",
+                                     (doc_hash, f"{doc_id}/{ids[0]}.rm")).fetchone()
+                if first and self.blob_store.has(first[0]):
+                    text = extract_page_typed_text(self.blob_store.get(first[0]))
+                    if re.match(r"^.+ (?:·|-) \d+ open(?: · \d+ done)? (?:·|-) page \d+/\d+(?:\n|$)", text):
+                        removed.update(set(ids) - active)
+        return removed
+
+    def _plan_task_pages(
+        self, doc_id: str, contents: list[str], printed_ids: list[list[str]]
+    ) -> tuple[list[str], list[bytes], dict[str, Any], dict[str, Any]]:
+        """Keep identical page blobs. A changed print gets a fresh .rm identity, and
+        replaced pages get explicit cPages deletions that survive a tablet merge."""
+        doc = self.db.get_document(doc_id) or {}
+        files = {f["file_id"]: f["blob_hash"] for f in doc.get("files", [])}
+        content_hash = files.get(f"{doc_id}.content")
+        old = json.loads(self.blob_store.get(content_hash)).get("cPages", {}) if content_hash else {}
+        previous = {p["id"]: p for p in old.get("pages", [])}
+        manifest = json.loads(self.db.get_state(f"task_page_manifest:{doc_id}", "{}"))
+        prior_active = [p["page_id"] for p in doc.get("pages", []) if not p["deleted"]]
+        retired = set(manifest["retired"]) if manifest else self._legacy_task_page_ids(doc_id, set(prior_active))
+        for pid, record in previous.items():
+            deleted = record.get("deleted", 0)
+            if isinstance(deleted, dict):
+                deleted = deleted.get("value")
+            if deleted:
+                retired.add(pid)
+
+        authors = list(old.get("uuids", []))
+        writer = str(uuid.uuid5(uuid.NAMESPACE_URL, f"urn:rmcompanion:tasks:{doc_id}"))
+        author = next((a["second"] for a in authors if a["first"] == writer), None)
+        if author is None:
+            author = max((a["second"] for a in authors), default=0) + 1
+            authors.append({"first": writer, "second": author})
+        clocks = [manifest.get("clock", 0)]
+        for record in [old, *previous.values()]:
+            for attr in record.values():
+                if isinstance(attr, dict) and "timestamp" in attr:
+                    clocks.append(int(attr["timestamp"].split(":")[-1]))
+        clock = max(clocks) + 1
+        stamp = f"{author}:{clock}"
+        active = []
+        blobs = []
+        records = []
+        for idx, (text, ids) in enumerate(zip(contents, printed_ids, strict=True)):
+            pid = prior_active[idx] if idx < len(prior_active) else ""
+            digest = files.get(f"{doc_id}/{pid}.rm")
+            data = self.blob_store.get(digest) if digest and self.blob_store.has(digest) else None
+            baseline = self.db.get_state(f"task_print:{doc_id}:{pid}", "") if pid else ""
+            if (pid in retired or data is None or extract_page_typed_text(data) != text
+                    or (baseline and json.loads(baseline)["ids"] != ids)):
+                pid = str(uuid.uuid4())
+                data = build_rm_text_blocks(text)
+            active.append(pid)
+            blobs.append(data)
+            record = dict(previous.get(pid, {}))
+            key = page_order_key(idx)
+            if record.get("idx", {}).get("value") != key:
+                record["idx"] = {"timestamp": stamp, "value": key}
+            record.setdefault("template", {"timestamp": stamp, "value": "P Blank"})
+            records.append({**record, "id": pid})
+
+        retired.update(previous.keys() | set(manifest.get("active", [])) | set(prior_active))
+        retired.difference_update(active)
+        for pid in sorted(retired):
+            record = dict(previous.get(pid, {}))
+            record.setdefault("idx", {"timestamp": stamp, "value": "zzzz"})
+            deletion = record.get("deleted")
+            if not isinstance(deletion, dict) or not deletion.get("value"):
+                record["deleted"] = {"timestamp": stamp, "value": 1}
+            records.append({**record, "id": pid})
+        last_opened = old.get("lastOpened", {})
+        if last_opened.get("value") not in active:
+            last_opened = {"timestamp": stamp, "value": active[0]}
+        c_pages = {**old, "pages": records, "uuids": authors, "lastOpened": last_opened,
+                   "original": old.get("original", {"timestamp": "0:0", "value": -1})}
+        return active, blobs, c_pages, {"active": active, "retired": sorted(retired), "clock": clock}
+
     def create_notebook(
         self,
         title: str,
@@ -172,6 +377,7 @@ class NotebookEditor:
         parent_id: str = "",
         pages_content: list[str] | None = None,
         doc_id: str = "",
+        printed_ids: list[list[str]] | None = None,
     ) -> dict[str, Any]:
         """Create a native reMarkable notebook with one or more pages.
 
@@ -186,7 +392,12 @@ class NotebookEditor:
         else:
             contents = [initial_text]
 
-        page_ids: list[str] = [str(uuid.uuid4()) for _ in contents]
+        task_pages = None
+        if printed_ids is not None:
+            page_ids, page_blobs, task_pages, manifest = self._plan_task_pages(doc_id, contents, printed_ids)
+        else:
+            page_ids = [str(uuid.uuid4()) for _ in contents]
+            page_blobs = [build_rm_text_blocks(text) for text in contents]
         files_meta: list[dict[str, Any]] = []
         doc_pages_meta: list[dict[str, Any]] = []
         c_pages_list: list[dict[str, Any]] = []
@@ -194,8 +405,7 @@ class NotebookEditor:
         total_bytes = 0
 
         # Create .rm files for each page
-        for idx, (p_id, text) in enumerate(zip(page_ids, contents)):
-            rm_bytes = build_rm_text_blocks(text)
+        for idx, (p_id, rm_bytes) in enumerate(zip(page_ids, page_blobs, strict=True)):
             rm_hash = hashlib.sha256(rm_bytes).hexdigest()
             self.blob_store.put(rm_hash, rm_bytes)
             total_bytes += len(rm_bytes)
@@ -233,7 +443,7 @@ class NotebookEditor:
 
         # Create .content file
         content_dict = {
-            "cPages": {
+            "cPages": task_pages or {
                 "lastOpened": {"timestamp": "1:1", "value": page_ids[0]},
                 "original": {"timestamp": "0:0", "value": -1},
                 "pages": c_pages_list,
@@ -255,6 +465,16 @@ class NotebookEditor:
             "textAlignment": "left",
             "textScale": 1,
         }
+        if printed_ids is not None:
+            old_tags = (self.db.get_document(doc_id) or {}).get("tags", [])
+            tags = [t for t in old_tags if not t.get("page_id") and t["tag"] != GENERATED_TASK_TAG]
+            tags.append({"tag": GENERATED_TASK_TAG, "timestamp": int(now_ms)})
+            content_dict["tags"] = [{"name": t["tag"], "timestamp": t["timestamp"]} for t in tags]
+            self.db.set_document_tags(doc_id, tags)
+            # Record which task each checkbox represented in this edition.
+            for pid, text, ids in zip(page_ids, contents, printed_ids, strict=True):
+                self.db.set_state(f"task_print:{doc_id}:{pid}", json.dumps({"lines": text.splitlines(), "ids": ids}))
+
         content_bytes = json.dumps(content_dict, indent=2).encode("utf-8")
         content_hash = hashlib.sha256(content_bytes).hexdigest()
         self.blob_store.put(content_hash, content_bytes)
@@ -319,11 +539,13 @@ class NotebookEditor:
         self.db.upsert_document(doc_record)
         self.db.set_document_files(doc_hash, files_meta)
         self.db.set_document_pages(doc_hash, doc_pages_meta)
+        if task_pages is not None:
+            self.db.set_state(f"task_page_manifest:{doc_id}", json.dumps(manifest))
 
         # Index typed content for full-text search and extract tasks
         for idx, text in enumerate(contents):
             if text.strip():
-                self.db.index_content(doc_id, idx, "typed", text)
+                self.db.index_content(doc_id, idx, "typed_text", text)
                 if self.task_extractor:
                     self.task_extractor.extract_from_typed_page(doc_id, idx, text)
 
@@ -464,8 +686,8 @@ class NotebookEditor:
         self.db.set_document_pages(new_doc_hash, pages)
 
         # Re-index full-text search and extract tasks
-        self.db.index_content(doc_id, page_idx, "typed", text)
-        if self.task_extractor and text.strip():
+        self.db.index_content(doc_id, page_idx, "typed_text", text)
+        if self.task_extractor:
             self.task_extractor.extract_from_typed_page(doc_id, page_idx, text)
 
         logger.info("Updated typed text for doc %s page %d", doc_id, page_idx)
@@ -602,27 +824,46 @@ class NotebookEditor:
         self,
         task_text: str,
         notebook_title: str = "Tasks",
+        stable_id: str | None = None,
+        *,
+        print_notebook: bool = True,
     ) -> dict[str, Any]:
         """Record a captured task and rebuild the consolidated Tasks notebook."""
+        if not self.db.task_engine_enabled:
+            raise ValueError("Task engine is disabled")
         clean = task_text.strip()
         now = time.time()
-        self.db.upsert_task({
-            "id": f"task_{uuid.uuid4().hex[:12]}",
+        fp = hashlib.sha256(f"captured:{clean.lower()}".encode()).hexdigest()
+        if stable_id:
+            fp = hashlib.sha256(f"capture-id:{stable_id}".encode()).hexdigest()
+        task_id = stable_id or f"task_{uuid.uuid4().hex[:12]}"
+        existing = self.db.get_task(task_id) if stable_id else None
+        if existing and existing["fingerprint"] != fp:
+            raise ValueError("Task ID already belongs to another task")
+        resolved_task_id = self.db.upsert_task({
+            "id": task_id,
             "doc_id": "",
             "page_idx": 0,
             "raw_text": clean,
             "clean_text": clean,
             "status": "open",
             "marker_type": "star",
-            "fingerprint": hashlib.sha256(f"captured:{clean.lower()}".encode()).hexdigest(),
+            "fingerprint": fp,
             "created_at": now,
         })
-        if not tasks_notebook_sync_enabled(self.db):
+        if not print_notebook or not tasks_notebook_sync_enabled(self.db):
             # Another app maintains the Tasks notebook: keep the task here, leave the tablet alone.
             # An empty id makes the callers' push_local_notebook a no-op.
-            return {"id": "", "visible_name": notebook_title, "task_line": f"[ ] {clean}", "notebook_sync": False}
+            return {
+                "id": "",
+                "task_id": resolved_task_id,
+                "visible_name": notebook_title,
+                "task_line": f"[ ] {clean}",
+                "notebook_sync": False,
+            }
         res = self.sync_tasks_to_notebook(notebook_title)
         res["task_line"] = f"[ ] {clean}"
+        res["task_id"] = resolved_task_id
         return res
 
     def append_note_to_notebook(
@@ -656,26 +897,41 @@ class NotebookEditor:
             "entry": entry,
         }
 
-    def sync_tasks_to_notebook(self, notebook_title: str = "Tasks") -> dict[str, Any]:
+    def sync_tasks_to_notebook(
+        self,
+        notebook_title: str = "Tasks",
+        exclude_external_lists: set[tuple[str, str]] | None = None,
+    ) -> dict[str, Any]:
         """Rebuild the single consolidated Tasks notebook from all open tasks.
 
         The notebook keeps one stable ID, so the cloud copy is updated in place rather than
         duplicated. It is a generated view: handwriting added to it on the tablet is replaced
-        on the next rebuild. Complete tasks in the web UI or by crossing them out at the source.
+        on the next rebuild (after checking for crossed-out tasks when Vision OCR is enabled).
         """
+        if not self.db.task_engine_enabled:
+            return {"id": "", "skipped": True}
         doc_id = self._tasks_notebook_id(notebook_title)
         # Set before writing so the task extractor skips our own generated lines.
         self.db.set_state(TASKS_NOTEBOOK_STATE_KEY, doc_id)
 
-        open_tasks = [t for t in self.db.list_tasks(status="open") if t.get("doc_id") != doc_id]
-        pages = layout_task_pages(notebook_title, open_tasks)
+        excluded = exclude_external_lists or set()
+        candidates = [
+            t
+            for t in self.db.list_tasks()
+            if t.get("doc_id") != doc_id
+            and (t.get("external_provider") or "", t.get("external_list_id") or "") not in excluded
+        ]
+        selected_tasks = select_tasks_for_notebook([t for t in candidates if t["status"] == "open" or not t.get("external_id")])
+        printed_ids: list[list[str]] = []
+        pages = layout_task_pages(notebook_title, selected_tasks, printed_ids=printed_ids)
         with self.db.connect() as conn:  # drop index rows for pages that no longer exist
             conn.execute("DELETE FROM search_index WHERE doc_id = ? AND source != 'title'", (doc_id,))
-        res = self.create_notebook(title=notebook_title, parent_id="", pages_content=pages, doc_id=doc_id)
+        res = self.create_notebook(title=notebook_title, parent_id="", pages_content=pages, doc_id=doc_id, printed_ids=printed_ids)
         return {
             "id": doc_id,
             "visible_name": notebook_title,
-            "task_count": len(open_tasks),
+            "task_count": sum(1 for t in selected_tasks if t.get("status") == "open"),
+            "completed_count": sum(1 for t in selected_tasks if t.get("status") == "completed"),
             "page_count": res["page_count"],
         }
 
@@ -683,7 +939,7 @@ class NotebookEditor:
         """Reuse the known Tasks notebook, else adopt a local one with that title, else a new ID."""
         known = self.db.get_state(TASKS_NOTEBOOK_STATE_KEY, "")
         known_doc = self.db.get_document(known) if known else None
-        if known_doc and not known_doc.get("deleted"):
+        if known and (not known_doc or not known_doc.get("deleted")):
             return known
         existing = next(
             (
@@ -712,52 +968,66 @@ class NotebookEditor:
             pages_content=parts,
         )
 
-    def import_pdf_file(
+    def _import_binary_file(
         self,
+        *,
         title: str,
-        pdf_bytes: bytes,
+        file_bytes: bytes,
+        file_type: str,
         parent_id: str = "",
     ) -> dict[str, Any]:
-        """Import a PDF document into the reMarkable library."""
+        """Import a PDF or EPUB binary document into the local reMarkable library."""
         import pymupdf
-        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as pdf_doc:
-            page_count = len(pdf_doc)
+
+        if file_type == "pdf":
+            with pymupdf.open(stream=file_bytes, filetype="pdf") as doc_handle:
+                page_count = len(doc_handle)
+            effective_page_count = page_count
+        else:
+            try:
+                with pymupdf.open(stream=file_bytes, filetype=file_type) as doc_handle:
+                    page_count = len(doc_handle)
+            except Exception:
+                page_count = 1
+            effective_page_count = max(1, page_count)
 
         now_ms = str(int(time.time() * 1000))
         doc_id = str(uuid.uuid4())
-        page_ids = [str(uuid.uuid4()) for _ in range(page_count)]
+        page_ids = [str(uuid.uuid4()) for _ in range(effective_page_count)]
 
         files_meta: list[dict[str, Any]] = []
         doc_pages_meta: list[dict[str, Any]] = []
         c_pages_list: list[dict[str, Any]] = []
 
-        # 1. Store PDF blob
-        pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
-        self.blob_store.put(pdf_hash, pdf_bytes)
+        # 1. Store primary binary blob (.pdf or .epub)
+        blob_hash = hashlib.sha256(file_bytes).hexdigest()
+        self.blob_store.put(blob_hash, file_bytes)
         files_meta.append({
-            "file_id": f"{doc_id}.pdf",
-            "blob_hash": pdf_hash,
-            "file_type": "pdf",
-            "size": len(pdf_bytes),
+            "file_id": f"{doc_id}.{file_type}",
+            "blob_hash": blob_hash,
+            "file_type": file_type,
+            "size": len(file_bytes),
         })
 
         for idx, p_id in enumerate(page_ids):
+            redir = idx if file_type == "pdf" else -1
             doc_pages_meta.append({
                 "page_idx": idx,
                 "page_id": p_id,
                 "deleted": False,
-                "redir": idx,
+                "redir": redir,
             })
-            c_pages_list.append({
+            c_page: dict[str, Any] = {
                 "id": p_id,
                 "idx": {"timestamp": f"1:{idx + 1}", "value": page_order_key(idx)},
-                "redir": {"timestamp": "1:1", "value": idx},
                 "template": {"timestamp": "1:1", "value": "P Blank"},
-            })
+            }
+            if file_type == "pdf":
+                c_page["redir"] = {"timestamp": "1:1", "value": idx}
+            c_pages_list.append(c_page)
 
         # 2. Store .pagedata
-        pagedata_content = "\n".join(["P Blank"] * page_count) + "\n"
-        pagedata_bytes = pagedata_content.encode("utf-8")
+        pagedata_bytes = ("\n".join(["P Blank"] * len(page_ids)) + "\n").encode("utf-8")
         pagedata_hash = hashlib.sha256(pagedata_bytes).hexdigest()
         self.blob_store.put(pagedata_hash, pagedata_bytes)
         files_meta.append({
@@ -777,7 +1047,7 @@ class NotebookEditor:
             "crdt": True,
             "dummyDocument": False,
             "extraMetadata": {},
-            "fileType": "pdf",
+            "fileType": file_type,
             "formatVersion": 2,
             "lineHeight": -1,
             "margins": 125,
@@ -786,7 +1056,7 @@ class NotebookEditor:
             "pageCount": page_count,
             "pages": page_ids,
             "pageTags": [],
-            "sizeInBytes": str(len(pdf_bytes)),
+            "sizeInBytes": str(len(file_bytes)),
             "textAlignment": "left",
             "textScale": 1,
         }
@@ -823,15 +1093,8 @@ class NotebookEditor:
             "size": len(meta_bytes),
         })
 
-        # Compute doc_hash
         entries = [
-            Entry(
-                hash=f["blob_hash"],
-                type="0",
-                doc_id=f["file_id"],
-                subfiles=0,
-                size=f["size"],
-            )
+            Entry(hash=f["blob_hash"], type="0", doc_id=f["file_id"], subfiles=0, size=f["size"])
             for f in files_meta
         ]
         doc_hash = compute_doc_index_hash(entries)
@@ -846,7 +1109,7 @@ class NotebookEditor:
             "last_opened_page": 0,
             "pinned": False,
             "deleted": False,
-            "file_type": "pdf",
+            "file_type": file_type,
             "page_count": page_count,
             "doc_hash": doc_hash,
         }
@@ -854,15 +1117,24 @@ class NotebookEditor:
         self.db.set_document_files(doc_hash, files_meta)
         self.db.set_document_pages(doc_hash, doc_pages_meta)
 
-        logger.info("Imported PDF document %s (%s) with %d pages", title, doc_id, page_count)
+        logger.info("Imported %s document %s (%s) with %d pages", file_type.upper(), title, doc_id, page_count)
         return {
             "id": doc_id,
             "visible_name": title,
             "page_count": page_count,
             "doc_hash": doc_hash,
             "parent_id": parent_id or "",
-            "file_type": "pdf",
+            "file_type": file_type,
         }
+
+    def import_pdf_file(
+        self,
+        title: str,
+        pdf_bytes: bytes,
+        parent_id: str = "",
+    ) -> dict[str, Any]:
+        """Import a PDF document into the reMarkable library."""
+        return self._import_binary_file(title=title, file_bytes=pdf_bytes, file_type="pdf", parent_id=parent_id)
 
     def import_epub_file(
         self,
@@ -871,151 +1143,7 @@ class NotebookEditor:
         parent_id: str = "",
     ) -> dict[str, Any]:
         """Import an EPUB document into the reMarkable library."""
-        import pymupdf
-        try:
-            with pymupdf.open(stream=epub_bytes, filetype="epub") as ep_doc:
-                page_count = len(ep_doc)
-        except Exception:
-            page_count = 1
-
-        now_ms = str(int(time.time() * 1000))
-        doc_id = str(uuid.uuid4())
-        page_ids = [str(uuid.uuid4()) for _ in range(max(1, page_count))]
-
-        files_meta: list[dict[str, Any]] = []
-        doc_pages_meta: list[dict[str, Any]] = []
-        c_pages_list: list[dict[str, Any]] = []
-
-        # 1. Store EPUB blob
-        epub_hash = hashlib.sha256(epub_bytes).hexdigest()
-        self.blob_store.put(epub_hash, epub_bytes)
-        files_meta.append({
-            "file_id": f"{doc_id}.epub",
-            "blob_hash": epub_hash,
-            "file_type": "epub",
-            "size": len(epub_bytes),
-        })
-
-        for idx, p_id in enumerate(page_ids):
-            doc_pages_meta.append({
-                "page_idx": idx,
-                "page_id": p_id,
-                "deleted": False,
-                "redir": -1,
-            })
-            c_pages_list.append({
-                "id": p_id,
-                "idx": {"timestamp": f"1:{idx + 1}", "value": page_order_key(idx)},
-                "template": {"timestamp": "1:1", "value": "P Blank"},
-            })
-
-        # 2. Store .pagedata
-        pagedata_content = "\n".join(["P Blank"] * len(page_ids)) + "\n"
-        pagedata_bytes = pagedata_content.encode("utf-8")
-        pagedata_hash = hashlib.sha256(pagedata_bytes).hexdigest()
-        self.blob_store.put(pagedata_hash, pagedata_bytes)
-        files_meta.append({
-            "file_id": f"{doc_id}.pagedata",
-            "blob_hash": pagedata_hash,
-            "file_type": "pagedata",
-            "size": len(pagedata_bytes),
-        })
-
-        # 3. Store .content
-        content_dict = {
-            "cPages": {
-                "lastOpened": {"timestamp": "1:1", "value": page_ids[0]},
-                "original": {"timestamp": "0:0", "value": -1},
-                "pages": c_pages_list,
-            },
-            "crdt": True,
-            "dummyDocument": False,
-            "extraMetadata": {},
-            "fileType": "epub",
-            "formatVersion": 2,
-            "lineHeight": -1,
-            "margins": 125,
-            "orientation": "portrait",
-            "originalPageCount": page_count,
-            "pageCount": page_count,
-            "pages": page_ids,
-            "pageTags": [],
-            "sizeInBytes": str(len(epub_bytes)),
-            "textAlignment": "left",
-            "textScale": 1,
-        }
-        content_bytes = json.dumps(content_dict, indent=2).encode("utf-8")
-        content_hash = hashlib.sha256(content_bytes).hexdigest()
-        self.blob_store.put(content_hash, content_bytes)
-        files_meta.append({
-            "file_id": f"{doc_id}.content",
-            "blob_hash": content_hash,
-            "file_type": "content",
-            "size": len(content_bytes),
-        })
-
-        # 4. Store .metadata
-        meta_dict = {
-            "createdTime": now_ms,
-            "lastModified": now_ms,
-            "lastOpened": now_ms,
-            "lastOpenedPage": 0,
-            "new": True,
-            "parent": parent_id or "",
-            "pinned": False,
-            "source": "",
-            "type": "DocumentType",
-            "visibleName": title,
-        }
-        meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
-        meta_hash = hashlib.sha256(meta_bytes).hexdigest()
-        self.blob_store.put(meta_hash, meta_bytes)
-        files_meta.append({
-            "file_id": f"{doc_id}.metadata",
-            "blob_hash": meta_hash,
-            "file_type": "metadata",
-            "size": len(meta_bytes),
-        })
-
-        entries = [
-            Entry(
-                hash=f["blob_hash"],
-                type="0",
-                doc_id=f["file_id"],
-                subfiles=0,
-                size=f["size"],
-            )
-            for f in files_meta
-        ]
-        doc_hash = compute_doc_index_hash(entries)
-
-        doc_record = {
-            "id": doc_id,
-            "visible_name": title,
-            "type": "DocumentType",
-            "parent_id": parent_id or "",
-            "last_modified": now_ms,
-            "last_opened": now_ms,
-            "last_opened_page": 0,
-            "pinned": False,
-            "deleted": False,
-            "file_type": "epub",
-            "page_count": page_count,
-            "doc_hash": doc_hash,
-        }
-        self.db.upsert_document(doc_record)
-        self.db.set_document_files(doc_hash, files_meta)
-        self.db.set_document_pages(doc_hash, doc_pages_meta)
-
-        logger.info("Imported EPUB document %s (%s) with %d pages", title, doc_id, page_count)
-        return {
-            "id": doc_id,
-            "visible_name": title,
-            "page_count": page_count,
-            "doc_hash": doc_hash,
-            "parent_id": parent_id or "",
-            "file_type": "epub",
-        }
+        return self._import_binary_file(title=title, file_bytes=epub_bytes, file_type="epub", parent_id=parent_id)
 
     def create_folder(self, name: str, parent_id: str = "") -> dict[str, Any]:
         """Create a new folder (CollectionType) in the library or nested inside a parent folder."""
@@ -1111,6 +1239,8 @@ class NotebookEditor:
             if parent.get("type") != "CollectionType":
                 raise ValueError(f"Target {new_parent_id} is not a folder")
 
+        previous_parent_id = doc.get("parent_id") or ""
+
         # Update metadata blob if present
         now_ms = str(int(time.time() * 1000))
         meta_key = f"{doc_id}.metadata"
@@ -1138,6 +1268,8 @@ class NotebookEditor:
             ]
             new_doc_hash = compute_doc_index_hash(entries)
             self.db.set_document_files(new_doc_hash, updated_files)
+            if doc.get("pages"):
+                self.db.set_document_pages(new_doc_hash, doc["pages"])
             doc["doc_hash"] = new_doc_hash
 
         # Update DB parent_id
@@ -1150,8 +1282,81 @@ class NotebookEditor:
             "id": doc_id,
             "visible_name": doc["visible_name"],
             "parent_id": new_parent_id,
+            "previous_parent_id": previous_parent_id,
             "type": doc["type"],
         }
+
+    def move_documents(self, doc_ids: list[str], new_parent_id: str = "") -> dict[str, Any]:
+        """Move multiple documents or folders into a single destination folder (or root "")."""
+        if new_parent_id:
+            parent = self.db.get_document(new_parent_id)
+            if not parent:
+                raise FileNotFoundError(f"Target folder {new_parent_id} not found")
+            if parent.get("type") != "CollectionType":
+                raise ValueError(f"Target {new_parent_id} is not a folder")
+        return self.move_documents_batch([(doc_id, new_parent_id) for doc_id in doc_ids], target_parent_id=new_parent_id)
+
+    def move_documents_batch(
+        self,
+        moves: list[tuple[str, str]],
+        *,
+        target_parent_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Move a batch of (doc_id, new_parent_id) pairs, recording previous parents for undo.
+
+        Per-item validation failures (missing item, moving a folder into itself/descendant,
+        moving the root Tasks notebook) are collected in `errors` without aborting valid moves.
+        """
+        moved: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        for raw_id, raw_parent in moves:
+            doc_id = (raw_id or "").strip()
+            dest_parent = raw_parent or ""
+            if not doc_id or doc_id in seen:
+                continue
+            seen.add(doc_id)
+
+            doc = self.db.get_document(doc_id)
+            if not doc:
+                errors.append({"id": doc_id, "visible_name": "", "error": f"Document {doc_id} not found"})
+                continue
+
+            prev_parent = doc.get("parent_id") or ""
+            if prev_parent == dest_parent:
+                skipped.append({
+                    "id": doc_id,
+                    "visible_name": doc["visible_name"],
+                    "parent_id": dest_parent,
+                    "previous_parent_id": prev_parent,
+                    "type": doc["type"],
+                    "reason": "Already in target folder",
+                })
+                continue
+
+            try:
+                res = self.move_document(doc_id, dest_parent)
+                moved.append(res)
+            except (FileNotFoundError, ValueError) as exc:
+                errors.append({
+                    "id": doc_id,
+                    "visible_name": doc.get("visible_name", ""),
+                    "error": str(exc),
+                })
+
+        result: dict[str, Any] = {
+            "moved": moved,
+            "skipped": skipped,
+            "errors": errors,
+            "moved_count": len(moved),
+            "skipped_count": len(skipped),
+            "error_count": len(errors),
+        }
+        if target_parent_id is not None:
+            result["target_parent_id"] = target_parent_id
+        return result
 
     def delete_document(self, doc_id: str) -> dict[str, Any]:
         """Soft delete a document or folder (including all nested descendants)."""
@@ -1160,22 +1365,6 @@ class NotebookEditor:
             raise FileNotFoundError(f"Document {doc_id} not found")
 
         affected_ids = self.db.soft_delete_document(doc_id)
-
-        # Update metadata blob as deleted
-        now_ms = str(int(time.time() * 1000))
-        meta_key = f"{doc_id}.metadata"
-        files = doc.get("files", [])
-        meta_file = next((f for f in files if f["file_id"] == meta_key), None)
-        if meta_file and self.blob_store.has(meta_file["blob_hash"]):
-            try:
-                meta_dict = json.loads(self.blob_store.get(meta_file["blob_hash"]).decode("utf-8"))
-            except Exception:
-                meta_dict = {}
-            meta_dict["deleted"] = True
-            meta_dict["lastModified"] = now_ms
-            new_meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
-            new_meta_hash = hashlib.sha256(new_meta_bytes).hexdigest()
-            self.blob_store.put(new_meta_hash, new_meta_bytes)
 
         return {
             "id": doc_id,

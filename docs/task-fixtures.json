@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "generated_tag": "un-remarkable:generated-tasks",
+  "normalization": [
+    {"input": "  - [X] **Send   Slides**.  ", "key": "send slides"},
+    {"input": "* __Call Marie__...", "key": "call marie"},
+    {"input": " [ ] Rebook\t10.30 train. ", "key": "rebook 10.30 train"}
+  ],
+  "extraction": [
+    {"input": "Meeting notes\n* Send the deck. Then lunch\n- [ ] Book the room\n[x] Draft agenda\nTODO: chase invoices\nFIXME: correct the date\nBudget * confirm numbers * update e.g. the forecast.", "found": [
+      {"key":"send the deck","status":"open"}, {"key":"book the room","status":"open"}, {"key":"draft agenda","status":"completed"},
+      {"key":"chase invoices","status":"open"}, {"key":"correct the date","status":"open"}, {"key":"confirm numbers","status":"open"},
+      {"key":"update e.g. the forecast","status":"open"}
+    ]},
+    {"input": "**Travel checklist**\n__Inbox__\n * an indented list bullet\n- Pack socks\n- [ ] **Book   hotel**.\n* Email __Steve__ * Return tickets.", "found": [
+      {"key":"book hotel","status":"open"}, {"key":"email steve","status":"open"}, {"key":"return tickets","status":"open"}
+    ]},
+    {"input": "* one\n* two\n* three\n* four\n* five\n* six\n* seven\n* eight\n* nine\nTODO: buy timber", "found":[{"key":"buy timber","status":"open"}]}
+  ]
+}

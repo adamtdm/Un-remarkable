@@ -1,5 +1,7 @@
+name: remarkable
 services:
   rmcompanion:
+    image: remarkable-rmcompanion:latest
     build: .
     container_name: rmcompanion
     restart: unless-stopped
@@ -13,6 +15,8 @@ services:
       - RMC_PORT=8099
       - RMC_SYNC_INTERVAL_SECONDS=${RMC_SYNC_INTERVAL_SECONDS:-120}
       - RMC_MAX_CONCURRENT_DOWNLOADS=${RMC_MAX_CONCURRENT_DOWNLOADS:-6}
+      - RMC_TASK_ENGINE=${RMC_TASK_ENGINE:-true}
+      - RMC_TASKS_NOTEBOOK_SYNC=${RMC_TASKS_NOTEBOOK_SYNC:-true}
       - RMC_LOG_LEVEL=${RMC_LOG_LEVEL:-INFO}
       # Vision OCR & Handwriting extraction settings (pulled live by container)
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}

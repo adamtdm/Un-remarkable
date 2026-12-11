@@ -94,11 +94,29 @@ cp .env.example .env
 | `RMC_PORT` | `8099` | Host port for the web UI, REST API and MCP endpoint |
 | `RMC_SYNC_INTERVAL_SECONDS` | `120` | Interval between background cloud sync checks |
 | `RMC_MAX_CONCURRENT_DOWNLOADS` | `6` | Parallel blob downloads during sync |
-| `RMC_TASKS_NOTEBOOK_SYNC` | `true` | Maintain the tablet's Tasks notebook. Set `false` (or untick *Keep Tasks notebook on tablet* in the Tasks view) when Un-remarkable for Mac maintains it |
+| `RMC_TASK_ENGINE` | `true` | Run task recognition, provider sync and task notebook writes. The **Run the task engine** setting in the Tasks view overrides this default. |
+| `RMC_TASKS_NOTEBOOK_SYNC` | `true` | Print the consolidated Tasks notebook. The **Keep Tasks notebook on tablet** setting overrides this default. Explicit project mirrors have their own settings. |
 | `RMC_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` / `OPENAI_BASE_URL` | – | Optional Vision OCR provider keys (can also be set in Settings) |
 
 Data is stored in `./data` next to `docker-compose.yml` (mounted at `/data` in the container).
+
+#### Using a Mac and a container with the same library
+
+Choose one installation to own tasks. For an always-on container, enable **Run the task engine** and point a Mac client that supports server tasks at the container's companion URL. For a Mac-owned library, disable **Run the task engine** on the container before enabling the Mac engine. The container continues mirroring documents and serving the reader and search in either role.
+
+| Client operation | HTTP contract |
+|---|---|
+| Discover the owner | `GET /api/tasks/engine` returns `{"engine":true}` or `{"engine":false}`. |
+| Change the container's role | `PUT /api/tasks/engine` with `{"enabled":false}` or `{"enabled":true}`. An in-progress task operation returns HTTP 409. |
+| Read the engine list | `GET /api/tasks`, optionally with `?status=open` or `?status=completed`. Each row includes `id`, `clean_text`, `status`, and its provider link. |
+| Capture a meeting action | `POST /api/tasks` with `{"id":"meeting-123-action-1","text":"Send the minutes"}`. Reuse the action's ID for retries. Edits, completion and deletion survive a replay. The existing `/api/tasks/create-item` route accepts the same payload. |
+| Change a task | `POST /api/tasks/{id}/status` with `{"status":"completed"}` or `{"status":"open"}`, `PATCH /api/tasks/{id}` with `{"text":"Updated title"}`, or `DELETE /api/tasks/{id}`. Task writes on a disabled engine return HTTP 409. |
+
+To move ownership, turn off the old engine, then save its `GET /api/tasks/export` response. Import the JSON with `POST /api/tasks/import` on the disabled destination. Import checks conflicting IDs and links before committing. Configure the same provider accounts, followed projects and routing on the destination, then enable it. The version 1 export carries task IDs, tombstones, pending operations, provider links, source-page history and printed checkbox history. Provider credentials stay on the installation that holds them.
+
+New followed projects use the consolidated Tasks notebook by default. The engine tags its generated notebooks in the reMarkable `.content` document's `tags` array with the name `un-remarkable:generated-tasks`. Both engines should use that exact tag to skip ordinary task recognition. The shared parser examples are in [task-fixtures.json](docs/task-fixtures.json). The role and offline-client behavior are specified in [TASKS.md](docs/TASKS.md).
+
 
 ### Security model
 There is no login. Anyone who can reach the port can read and change your library, so only expose it on your home network or tailnet, never the public internet. Other websites you visit cannot use it: the server sends no CORS headers (so other sites can't read responses) and rejects writes that the browser marks as cross-site.

@@ -11,6 +11,8 @@ const state = {
   pageTurnMode: localStorage.getItem("rmc_page_turn_mode") || "both",
   appTheme: localStorage.getItem("rmc_theme") || "dark",
   themePreference: localStorage.getItem("rmc_theme_pref") || "auto",
+  accentPreset: localStorage.getItem("rmc_accent_preset") || "default",
+  customAccentHex: localStorage.getItem("rmc_accent_custom") || "#FF4D94",
   viewMode: localStorage.getItem("rmc_view_mode") || "grid",
   allDocs: [],
   currentRenderedDocs: [],
@@ -26,6 +28,10 @@ const state = {
   qcMode: "task",
   currentView: "library",
   draggedDoc: null,
+  draggedDocs: [],
+  selectionMode: false,
+  selectedDocIds: new Set(),
+  lastSelectedDocId: null,
 };
 
 // 5-stop slider profiles
@@ -77,7 +83,7 @@ const ICONS = {
 };
 
 // --- Sleek Scandinavian Toast Notification System ---
-function showToast(message, type = "info", duration = 3500) {
+function showToast(message, type = "info", duration = 3500, options = {}) {
   let container = document.getElementById("toast-container");
   if (!container) {
     container = document.createElement("div");
@@ -99,11 +105,13 @@ function showToast(message, type = "info", duration = 3500) {
   };
 
   const iconHtml = iconMap[type] || iconMap.info;
+  const hasAction = Boolean(options && options.actionLabel && typeof options.onAction === "function");
 
   toast.innerHTML = `
     <span class="toast-icon">${iconHtml}</span>
     <span class="toast-message">${escapeHtml(String(message))}</span>
-    <button class="toast-close" aria-label="Dismiss">✕</button>
+    ${hasAction ? `<button type="button" class="toast-action-btn">${escapeHtml(String(options.actionLabel))}</button>` : ""}
+    <button type="button" class="toast-close" aria-label="Dismiss">✕</button>
   `;
 
   let dismissTimeout = null;
@@ -114,6 +122,20 @@ function showToast(message, type = "info", duration = 3500) {
     toast.addEventListener("animationend", () => {
       toast.remove();
     }, { once: true });
+    setTimeout(() => toast.remove(), 350);
+  }
+
+  if (hasAction) {
+    const actionBtn = toast.querySelector(".toast-action-btn");
+    actionBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      actionBtn.disabled = true;
+      try {
+        await options.onAction();
+      } finally {
+        dismiss();
+      }
+    });
   }
 
   toast.querySelector(".toast-close").addEventListener("click", (e) => {
@@ -126,7 +148,7 @@ function showToast(message, type = "info", duration = 3500) {
   });
 
   toast.addEventListener("mouseleave", () => {
-    dismissTimeout = setTimeout(dismiss, 1500);
+    dismissTimeout = setTimeout(dismiss, 1800);
   });
 
   container.appendChild(toast);
@@ -141,10 +163,7 @@ const el = {
   btnSyncStatus: document.getElementById("btn-sync-status"),
   syncStatusDot: document.getElementById("sync-status-dot"),
   syncIconSvg: document.getElementById("sync-icon-svg"),
-  syncBadge: document.getElementById("sync-badge"),
-  syncText: document.getElementById("sync-text"),
   btnSyncNow: document.getElementById("btn-sync-now"),
-  btnSyncDrawerToggle: document.getElementById("btn-sync-drawer-toggle"),
   syncDrawer: document.getElementById("sync-drawer"),
   btnSyncDrawerClose: document.getElementById("btn-sync-drawer-close"),
   syncDrawerStage: document.getElementById("sync-drawer-stage"),
@@ -188,7 +207,6 @@ const el = {
   turnModeBoth: document.getElementById("turn-mode-both"),
   btnCopyMcpConfig: document.getElementById("btn-copy-mcp-config"),
   btnCopyMcpUrl: document.getElementById("btn-copy-mcp-url"),
-  btnCopyMcpLocal: document.getElementById("btn-copy-mcp-local"),
   btnCopyMcpSse: document.getElementById("btn-copy-mcp-sse"),
   btnCopyMcpSsh: document.getElementById("btn-copy-mcp-ssh"),
   btnCopyMcpProxy: document.getElementById("btn-copy-mcp-proxy"),
@@ -213,9 +231,9 @@ const el = {
   folderOptionsMenu: document.getElementById("folder-options-menu"),
   menuFolderExclude: document.getElementById("menu-folder-exclude"),
   menuFolderNewSubfolder: document.getElementById("menu-folder-new-subfolder"),
-  btnFolderExclude: document.getElementById("btn-folder-exclude"),
+  menuFolderMove: document.getElementById("menu-folder-move"),
+  btnSelectMode: document.getElementById("btn-select-mode"),
   folderExcludeLabel: document.getElementById("folder-exclude-label"),
-  folderExcludeIcon: document.getElementById("folder-exclude-icon"),
   btnOpenConverter: document.getElementById("btn-open-converter"),
 
   searchInput: document.getElementById("search-input"),
@@ -229,7 +247,6 @@ const el = {
   readerHeader: document.getElementById("reader-header"),
   readerNav: document.getElementById("reader-nav"),
   readerTitle: document.getElementById("reader-title"),
-  readerExcludeBadge: document.getElementById("reader-exclude-badge"),
   readerPageIndicator: document.getElementById("reader-page-indicator"),
   readerPageDisplay: document.getElementById("reader-page-display"),
   readerPageCurrent: document.getElementById("reader-page-current"),
@@ -243,6 +260,7 @@ const el = {
   btnReaderClose: document.getElementById("btn-reader-close"),
   btnReaderCloseText: document.getElementById("btn-reader-close-text"),
   btnReaderExcludeToggle: document.getElementById("btn-reader-exclude-toggle"),
+  btnReaderMove: document.getElementById("btn-reader-move"),
   btnReaderConvert: document.getElementById("btn-reader-convert"),
   btnFitToggle: document.getElementById("btn-fit-toggle"),
   btnTwoPageToggle: document.getElementById("btn-two-page-toggle"),
@@ -297,9 +315,8 @@ const el = {
   // Tasks elements
   btnTasksToggle: document.getElementById("btn-tasks-toggle"),
   tasksBadge: document.getElementById("tasks-badge"),
-  tasksModal: document.getElementById("tasks-modal"),
-  btnTasksClose: document.getElementById("btn-tasks-close"),
-  btnTasksDone: document.getElementById("btn-tasks-done"),
+  tasksView: document.getElementById("tasks-view"),
+  btnTasksBack: document.getElementById("btn-tasks-back"),
   tasksCountPill: document.getElementById("tasks-count-pill"),
   tasksList: document.getElementById("tasks-list"),
   btnTasksScanAll: document.getElementById("btn-tasks-scan-all"),
@@ -346,6 +363,7 @@ const el = {
   deliveryWeatherLocation: document.getElementById("delivery-weather-location"),
   deliveryIncludeWikipedia: document.getElementById("delivery-include-wikipedia"),
   deliveryNewspaperArticlesPerFeed: document.getElementById("delivery-newspaper-articles-per-feed"),
+  deliveryIncludeImages: document.getElementById("delivery-include-images"),
   deliveryNewspaperFullBody: document.getElementById("delivery-newspaper-full-body"),
   deliveryRssFeeds: document.getElementById("delivery-rss-feeds"),
   btnDeliveryNewspaperNow: document.getElementById("btn-delivery-newspaper-now"),
@@ -421,28 +439,48 @@ const el = {
   trayIconExclude: document.getElementById("tray-icon-exclude"),
   trayLabelExclude: document.getElementById("tray-label-exclude"),
   trayDescExclude: document.getElementById("tray-desc-exclude"),
+  trayBtnNewSubfolder: document.getElementById("tray-btn-new-subfolder"),
   trayBtnMove: document.getElementById("tray-btn-move"),
+  trayBtnSelect: document.getElementById("tray-btn-select"),
   trayBtnDelete: document.getElementById("tray-btn-delete"),
   trayBtnCancel: document.getElementById("tray-btn-cancel"),
 
-  // Folder management elements
-  btnNewFolder: document.getElementById("btn-new-folder"),
+  // Folder management & bulk selection elements
   newFolderModal: document.getElementById("new-folder-modal"),
+  newFolderModalTitle: document.getElementById("new-folder-modal-title"),
   btnNewFolderClose: document.getElementById("btn-new-folder-close"),
   btnNewFolderCancel: document.getElementById("btn-new-folder-cancel"),
+  btnNewFolderSubmit: document.getElementById("btn-new-folder-submit"),
   formNewFolder: document.getElementById("form-new-folder"),
   inputNewFolderName: document.getElementById("input-new-folder-name"),
+  selectNewFolderParent: document.getElementById("select-new-folder-parent"),
   newFolderLocationHint: document.getElementById("new-folder-location-hint"),
+  newFolderError: document.getElementById("new-folder-error"),
 
   moveFolderModal: document.getElementById("move-folder-modal"),
+  moveModalTitle: document.getElementById("move-modal-title"),
   btnMoveFolderClose: document.getElementById("btn-move-folder-close"),
   btnMoveFolderCancel: document.getElementById("btn-move-folder-cancel"),
   btnMoveFolderSubmit: document.getElementById("btn-move-folder-submit"),
   moveModalDocTitle: document.getElementById("move-modal-doc-title"),
+  moveModalItemsPreview: document.getElementById("move-modal-items-preview"),
+  moveModalWarning: document.getElementById("move-modal-warning"),
+  moveRecentSection: document.getElementById("move-recent-section"),
+  moveRecentChips: document.getElementById("move-recent-chips"),
   formQuickNewFolder: document.getElementById("form-quick-new-folder"),
   inputQuickNewFolder: document.getElementById("input-quick-new-folder"),
+  btnQuickCreateFolder: document.getElementById("btn-quick-create-folder"),
   inputFolderSearch: document.getElementById("input-folder-search"),
   folderTreeContainer: document.getElementById("folder-tree-container"),
+
+  bulkActionBar: document.getElementById("bulk-action-bar"),
+  bulkSelectAll: document.getElementById("bulk-select-all"),
+  bulkSelectedCount: document.getElementById("bulk-selected-count"),
+  btnBulkSelectNotebooks: document.getElementById("btn-bulk-select-notebooks"),
+  btnBulkMoveUp: document.getElementById("btn-bulk-move-up"),
+  btnBulkMove: document.getElementById("btn-bulk-move"),
+  btnBulkCancel: document.getElementById("btn-bulk-cancel"),
+  bulkStatusLive: document.getElementById("bulk-status-live"),
 
   // Mobile Reader Options elements
   btnReaderTypeMobile: document.getElementById("btn-reader-type-mobile"),
@@ -463,6 +501,7 @@ const el = {
   trayReaderRtlLabel: document.getElementById("tray-reader-rtl-label"),
   trayReaderCover: document.getElementById("tray-reader-cover"),
   trayReaderCoverLabel: document.getElementById("tray-reader-cover-label"),
+  trayReaderMove: document.getElementById("tray-reader-move"),
   trayReaderConvert: document.getElementById("tray-reader-convert"),
   trayReaderExclude: document.getElementById("tray-reader-exclude"),
   trayReaderExcludeLabel: document.getElementById("tray-reader-exclude-label"),
@@ -470,7 +509,6 @@ const el = {
   trayReaderClose: document.getElementById("tray-reader-close"),
 
   // Quick Capture elements
-  btnQuickCapture: document.getElementById("btn-quick-capture"),
   quickCaptureModal: document.getElementById("quick-capture-modal"),
   btnModalQcClose: document.getElementById("btn-modal-qc-close"),
   btnModalQcCancel: document.getElementById("btn-modal-qc-cancel"),
@@ -481,6 +519,178 @@ const el = {
   qcNoteOptions: document.getElementById("qc-note-options"),
   qcNotebookTitle: document.getElementById("qc-notebook-title"),
 };
+
+// --- Accent Colour Management (Normal UI & Experimental Column Rules UI) ---
+const ACCENT_PRESETS = {
+  rose: {
+    label: "Rose",
+    dark: { accent: "#FF4D94", hover: "#FF6BA6", onAccent: "#0B0B0C" },
+    light: { accent: "#E0006B", hover: "#C2005C", onAccent: "#FFFFFF" },
+  },
+  cobalt: {
+    label: "Cobalt",
+    dark: { accent: "#5B9BFF", hover: "#7CB0FF", onAccent: "#0B0B0C" },
+    light: { accent: "#1D5CE6", hover: "#1649BD", onAccent: "#FFFFFF" },
+  },
+  emerald: {
+    label: "Emerald",
+    dark: { accent: "#34D399", hover: "#5EE2B0", onAccent: "#0B0B0C" },
+    light: { accent: "#058A5E", hover: "#04714D", onAccent: "#FFFFFF" },
+  },
+  amber: {
+    label: "Amber",
+    dark: { accent: "#FBBF24", hover: "#FCCE52", onAccent: "#0B0B0C" },
+    light: { accent: "#B86B00", hover: "#995800", onAccent: "#FFFFFF" },
+  },
+  violet: {
+    label: "Violet",
+    dark: { accent: "#A78BFA", hover: "#BCA6FC", onAccent: "#0B0B0C" },
+    light: { accent: "#6D28D9", hover: "#5B21B6", onAccent: "#FFFFFF" },
+  },
+  coral: {
+    label: "Coral",
+    dark: { accent: "#FF785A", hover: "#FF937A", onAccent: "#0B0B0C" },
+    light: { accent: "#D94126", hover: "#B8331C", onAccent: "#FFFFFF" },
+  },
+  teal: {
+    label: "Teal",
+    dark: { accent: "#2DD4BF", hover: "#5EEAD4", onAccent: "#0B0B0C" },
+    light: { accent: "#0F766E", hover: "#115E59", onAccent: "#FFFFFF" },
+  },
+  mono: {
+    label: "Ink",
+    dark: { accent: "#F5F4EF", hover: "#FFFFFF", onAccent: "#121211" },
+    light: { accent: "#181816", hover: "#000000", onAccent: "#FFFFFF" },
+  },
+};
+
+function normalizeAccentHex(raw, fallback = "#FF4D94") {
+  if (typeof raw !== "string") return fallback;
+  const cleaned = raw.trim().replace(/^#/, "");
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return "#" + cleaned.toUpperCase();
+  }
+  if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+    return "#" + cleaned.split("").map((c) => c + c).join("").toUpperCase();
+  }
+  return fallback;
+}
+
+function hexToRgbChannels(hex) {
+  const norm = normalizeAccentHex(hex).slice(1);
+  return [
+    parseInt(norm.slice(0, 2), 16),
+    parseInt(norm.slice(2, 4), 16),
+    parseInt(norm.slice(4, 6), 16),
+  ];
+}
+
+function computeOnAccentColor(hex) {
+  const [r, g, b] = hexToRgbChannels(hex).map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance > 0.36 ? "#0B0B0C" : "#FFFFFF";
+}
+
+function shiftHexBrightness(hex, delta) {
+  const [r, g, b] = hexToRgbChannels(hex);
+  const clamp = (n) => Math.max(0, Math.min(255, Math.round(n)));
+  const nr = clamp(r + delta);
+  const ng = clamp(g + delta);
+  const nb = clamp(b + delta);
+  return "#" + [nr, ng, nb].map((v) => v.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+function resolveAccentTokens(presetId, customHex, isDark, isMacUi) {
+  const validPreset = (presetId === "default" || presetId === "custom" || ACCENT_PRESETS[presetId])
+    ? presetId
+    : "default";
+  const safeCustom = normalizeAccentHex(customHex, isDark ? "#FF4D94" : "#E0006B");
+
+  let accent;
+  let hover;
+  let onAccent;
+  let label;
+
+  if (validPreset === "custom") {
+    accent = safeCustom;
+    hover = shiftHexBrightness(safeCustom, isDark ? 24 : -24);
+    onAccent = computeOnAccentColor(safeCustom);
+    label = safeCustom;
+  } else {
+    const effectiveKey = validPreset === "default" ? (isMacUi ? "rose" : "mono") : validPreset;
+    const entry = ACCENT_PRESETS[effectiveKey] || ACCENT_PRESETS.mono;
+    const tone = isDark ? entry.dark : entry.light;
+    accent = tone.accent;
+    hover = tone.hover;
+    onAccent = tone.onAccent;
+    label = validPreset === "default" ? "Default" : entry.label;
+  }
+
+  const [r, g, b] = hexToRgbChannels(accent);
+  const dimAlpha = isDark ? 0.14 : 0.09;
+  const ringAlpha = isDark ? 0.28 : 0.20;
+  const previewMacAccent = validPreset === "default"
+    ? (isDark ? ACCENT_PRESETS.rose.dark.accent : ACCENT_PRESETS.rose.light.accent)
+    : accent;
+
+  return {
+    preset: validPreset,
+    label,
+    accent,
+    hover,
+    onAccent,
+    dim: `rgba(${r}, ${g}, ${b}, ${dimAlpha})`,
+    alpha: `rgba(${r}, ${g}, ${b}, ${ringAlpha})`,
+    previewMacAccent,
+    customHex: safeCustom,
+  };
+}
+
+function applyAccentColor(presetId = state.accentPreset, customHex = state.customAccentHex, persist = true) {
+  const isDark = (state.appTheme || "dark") === "dark";
+  const isMacUi = document.documentElement.getAttribute("data-ui") === "mac";
+  const tokens = resolveAccentTokens(presetId, customHex, isDark, isMacUi);
+
+  state.accentPreset = tokens.preset;
+  state.customAccentHex = tokens.customHex;
+
+  if (persist) {
+    try {
+      localStorage.setItem("rmc_accent_preset", tokens.preset);
+      localStorage.setItem("rmc_accent_custom", tokens.customHex);
+    } catch (_) {}
+  }
+
+  const root = document.documentElement;
+  root.setAttribute("data-accent", tokens.preset);
+  root.style.setProperty("--accent", tokens.accent);
+  root.style.setProperty("--accent-hover", tokens.hover);
+  root.style.setProperty("--accent-dim", tokens.dim);
+  root.style.setProperty("--accent-alpha", tokens.alpha);
+  root.style.setProperty("--on-accent", tokens.onAccent);
+  root.style.setProperty("--cr-on-accent", tokens.onAccent);
+  root.style.setProperty("--preview-mac-accent", tokens.previewMacAccent);
+  root.style.setProperty("--custom-swatch-color", tokens.customHex);
+
+  const labelEl = document.getElementById("accent-active-label");
+  if (labelEl) labelEl.textContent = tokens.label;
+
+  const customInput = document.getElementById("accent-custom-input");
+  if (customInput && customInput.value.toUpperCase() !== tokens.customHex) {
+    customInput.value = tokens.customHex;
+  }
+
+  document.querySelectorAll("#accent-swatch-grid [data-accent-preset]").forEach((btn) => {
+    const active = btn.getAttribute("data-accent-preset") === tokens.preset;
+    btn.classList.toggle("active", active);
+    if (btn.getAttribute("role") === "radio") {
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    }
+  });
+}
 
 // --- Theme Management ---
 function getEffectiveTheme(pref) {
@@ -497,6 +707,7 @@ function applyAppTheme(pref) {
   state.appTheme = effectiveTheme;
   document.documentElement.setAttribute("data-theme", effectiveTheme);
   localStorage.setItem("rmc_theme", effectiveTheme);
+  applyAccentColor(state.accentPreset, state.customAccentHex, false);
 
   const isDark = effectiveTheme === "dark";
   document.querySelectorAll(".doc-card-thumb img[data-doc-id], .shelf-thumb img[data-doc-id]").forEach((img) => {
@@ -508,6 +719,9 @@ function applyAppTheme(pref) {
   if (el.themeChoiceAuto) el.themeChoiceAuto.checked = pref === "auto";
   if (el.themeChoiceDark) el.themeChoiceDark.checked = pref === "dark";
   if (el.themeChoiceLight) el.themeChoiceLight.checked = pref === "light";
+  if (typeof renderMacPickUpBand === "function" && document.documentElement.getAttribute("data-ui") === "mac") {
+    renderMacPickUpBand();
+  }
 }
 
 if (window.matchMedia) {
@@ -532,20 +746,31 @@ if (el.btnThemeToggle) {
 applyAppTheme(state.themePreference);
 
 // --- Reading & Gesture Preferences ---
-function applyPageTurnMode(mode) {
-  if (mode !== "swipe" && mode !== "tap" && mode !== "both") {
+function applyPageTurnMode(mode, persist = true) {
+  if (mode !== "swipe" && mode !== "tap" && mode !== "both" && mode !== "scroll") {
     mode = "both";
   }
+  const changed = state.pageTurnMode !== mode;
   state.pageTurnMode = mode;
-  localStorage.setItem("rmc_page_turn_mode", mode);
+  if (persist) {
+    if (state.currentDoc) {
+      state.currentDoc.page_turn_mode = mode;
+      saveViewPrefs(state.currentDoc, { page_turn_mode: mode });
+    } else localStorage.setItem("rmc_page_turn_mode", mode);
+  }
+  document.querySelectorAll(".file-reading-mode").forEach((select) => { select.value = mode; });
   if (el.turnModeSwipe) el.turnModeSwipe.checked = mode === "swipe";
   if (el.turnModeTap) el.turnModeTap.checked = mode === "tap";
   if (el.turnModeBoth) el.turnModeBoth.checked = mode === "both";
+  const scrollOption = document.getElementById("turn-mode-scroll");
+  if (scrollOption) scrollOption.checked = mode === "scroll";
+  if (changed && persist && state.currentDoc) loadCurrentPage();
 }
 
 if (el.turnModeSwipe) el.turnModeSwipe.addEventListener("change", () => applyPageTurnMode("swipe"));
 if (el.turnModeTap) el.turnModeTap.addEventListener("change", () => applyPageTurnMode("tap"));
 if (el.turnModeBoth) el.turnModeBoth.addEventListener("change", () => applyPageTurnMode("both"));
+document.getElementById("turn-mode-scroll")?.addEventListener("change", () => applyPageTurnMode("scroll"));
 applyPageTurnMode(state.pageTurnMode);
 
 // --- Sync Progress Drawer ---
@@ -556,12 +781,6 @@ function setSyncDrawer(open) {
 
 if (el.btnSyncStatus) {
   el.btnSyncStatus.addEventListener("click", () => setSyncDrawer(!state.syncDrawerOpen));
-}
-if (el.btnSyncDrawerToggle) {
-  el.btnSyncDrawerToggle.addEventListener("click", () => setSyncDrawer(!state.syncDrawerOpen));
-}
-if (el.syncBadge) {
-  el.syncBadge.addEventListener("click", () => setSyncDrawer(!state.syncDrawerOpen));
 }
 if (el.btnSyncDrawerClose) {
   el.btnSyncDrawerClose.addEventListener("click", () => setSyncDrawer(false));
@@ -644,11 +863,18 @@ async function fetchStatus() {
     if (!res.ok) return;
     const data = await res.json();
     const sync = data.sync;
+    const isDemo = Boolean(data.demo_mode || sync.demo_mode);
+    if (typeof updateDemoModeUi === "function") updateDemoModeUi(isDemo);
 
-    if (el.syncBadge) el.syncBadge.className = `sync-badge ${sync.status}`;
-    if (!sync.is_authenticated) {
-      if (el.syncBadge) el.syncBadge.className = "sync-badge unauth";
-      if (el.syncText) el.syncText.textContent = "Unlinked";
+    if (isDemo) {
+      if (el.authBanner) el.authBanner.style.display = "none";
+      if (el.btnAuthOpen) el.btnAuthOpen.style.display = "none";
+      if (el.syncStatusDot) el.syncStatusDot.className = "sync-status-dot synced";
+      if (el.btnSyncStatus) {
+        el.btnSyncStatus.classList.remove("is-syncing");
+        el.btnSyncStatus.title = "Demo Mode active — cloud sync paused (manage in Settings)";
+      }
+    } else if (!sync.is_authenticated) {
       if (el.authBanner) el.authBanner.style.display = "flex";
       if (el.btnAuthOpen) el.btnAuthOpen.style.display = "inline-flex";
       if (el.syncStatusDot) el.syncStatusDot.className = "sync-status-dot unauth";
@@ -662,21 +888,18 @@ async function fetchStatus() {
       if (sync.status === "syncing") {
         const p = sync.progress || {};
         const pct = p.total_docs > 0 ? Math.round((p.current_doc_idx / p.total_docs) * 100) : 0;
-        if (el.syncText) el.syncText.textContent = `Syncing (${pct}%)`;
         if (el.syncStatusDot) el.syncStatusDot.className = "sync-status-dot syncing";
         if (el.btnSyncStatus) {
           el.btnSyncStatus.classList.add("is-syncing");
           el.btnSyncStatus.title = `Syncing with reMarkable Cloud (${pct}%) - Click for logs`;
         }
       } else if (sync.status === "error") {
-        if (el.syncText) el.syncText.textContent = "Sync Error";
         if (el.syncStatusDot) el.syncStatusDot.className = "sync-status-dot error";
         if (el.btnSyncStatus) {
           el.btnSyncStatus.classList.remove("is-syncing");
           el.btnSyncStatus.title = "Sync Error (Click to view logs)";
         }
       } else {
-        if (el.syncText) el.syncText.textContent = `Synced (Gen ${sync.last_generation})`;
         if (el.syncStatusDot) el.syncStatusDot.className = "sync-status-dot synced";
         if (el.btnSyncStatus) {
           el.btnSyncStatus.classList.remove("is-syncing");
@@ -702,10 +925,6 @@ async function fetchStatus() {
 if (el.btnSyncNow) {
   el.btnSyncNow.addEventListener("click", async () => {
     el.btnSyncNow.disabled = true;
-    if (el.syncBadge) {
-      el.syncBadge.className = "sync-badge syncing";
-      if (el.syncText) el.syncText.textContent = "Syncing...";
-    }
     if (el.syncStatusDot) el.syncStatusDot.className = "sync-status-dot syncing";
     if (el.btnSyncStatus) el.btnSyncStatus.classList.add("is-syncing");
     setSyncDrawer(true);
@@ -809,8 +1028,16 @@ function renderBreadcrumbs() {
         e.preventDefault();
         e.stopPropagation();
         a.classList.remove("breadcrumb-drop-target");
-        if (state.draggedDoc && state.draggedDoc.id !== item.id) {
-          await moveItemToFolder(state.draggedDoc.id, state.draggedDoc.name, item.id, item.name);
+        const dragged = state.draggedDocs && state.draggedDocs.length > 0
+          ? state.draggedDocs
+          : (state.draggedDoc ? [state.draggedDoc] : []);
+        if (dragged.length > 0) {
+          const validDragged = dragged.filter((d) => d.id !== item.id);
+          if (validDragged.length === 1) {
+            await moveItemToFolder(validDragged[0].id, validDragged[0].visible_name || validDragged[0].name, item.id, item.name);
+          } else if (validDragged.length > 1) {
+            await executeBulkMove(validDragged, item.id, item.name);
+          }
         } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           await uploadExternalFiles(e.dataTransfer.files, item.id, item.name);
         }
@@ -822,6 +1049,9 @@ function renderBreadcrumbs() {
 }
 
 async function navigateToFolder(folderId, pathIndex = null) {
+  if (state.currentFolder !== folderId) {
+    exitSelectionMode(false);
+  }
   state.currentFolder = folderId;
   if (pathIndex !== null) {
     state.folderPath = state.folderPath.slice(0, pathIndex + 1);
@@ -832,11 +1062,10 @@ async function navigateToFolder(folderId, pathIndex = null) {
 }
 
 el.brandHome.addEventListener("click", (e) => {
+  if (!isPlainLinkClick(e)) return;
   e.preventDefault();
-  if (state.currentView === "settings") {
-    navigateToView("library", true);
-  }
-  closeReader();
+  if (state.currentDoc) closeReader(false);
+  navigateToView("library");
   navigateToFolder("", 0);
 });
 
@@ -844,7 +1073,6 @@ el.brandHome.addEventListener("click", (e) => {
 async function updateFolderExclusionButton() {
   if (!state.currentFolder) {
     if (el.folderOptionsContainer) el.folderOptionsContainer.style.display = "none";
-    if (el.btnFolderExclude) el.btnFolderExclude.style.display = "none";
     return;
   }
 
@@ -892,7 +1120,23 @@ if (el.menuFolderExclude) {
 if (el.menuFolderNewSubfolder) {
   el.menuFolderNewSubfolder.addEventListener("click", () => {
     if (el.folderOptionsMenu) el.folderOptionsMenu.style.display = "none";
-    if (el.btnNewFolder) el.btnNewFolder.click();
+    const currentItem = state.folderPath.length > 0 ? state.folderPath[state.folderPath.length - 1] : null;
+    openNewFolderModal(state.currentFolder ? { id: state.currentFolder, name: currentItem?.name || "" } : null);
+  });
+}
+
+if (el.menuFolderMove) {
+  el.menuFolderMove.addEventListener("click", async () => {
+    if (!state.currentFolder) return;
+    if (el.folderOptionsMenu) el.folderOptionsMenu.style.display = "none";
+    try {
+      const res = await fetch(`/api/documents/${state.currentFolder}`);
+      if (!res.ok) return;
+      const folder = await res.json();
+      openMoveFolderModal(folder);
+    } catch (e) {
+      console.error("Failed to open move dialog for current folder", e);
+    }
   });
 }
 
@@ -989,6 +1233,7 @@ async function fetchDocuments() {
     state.currentRenderedDocs = docs;
     renderDocumentGrid(docs);
     renderContinueShelf();
+    if (typeof renderMacWorkspace === "function") renderMacWorkspace();
   } catch (e) {
     console.error("Failed to load documents", e);
   }
@@ -1038,6 +1283,12 @@ function renderDocumentGrid(docs) {
   el.docGrid.innerHTML = "";
   el.docGrid.className = state.viewMode === "list" ? "doc-list" : "doc-grid";
 
+  // Prune any selected IDs that are no longer in the visible view
+  const visibleIds = new Set(docs.map((d) => d.id));
+  for (const sid of Array.from(state.selectedDocIds)) {
+    if (!visibleIds.has(sid)) state.selectedDocIds.delete(sid);
+  }
+
   if (docs.length === 0) {
     el.docGrid.innerHTML = `
       <div style="grid-column: 1/-1; text-align: center; padding: 4rem 1rem; color: var(--text-muted);">
@@ -1045,6 +1296,7 @@ function renderDocumentGrid(docs) {
         <p style="font-size: 0.85rem;">Items synced from your reMarkable tablet will appear here.</p>
       </div>
     `;
+    updateSelectionUI();
     return;
   }
 
@@ -1053,12 +1305,20 @@ function renderDocumentGrid(docs) {
   docs.forEach((doc) => {
     const isFolder = doc.type === "CollectionType";
     const isExcluded = Boolean(doc.exclude_from_search || doc.effective_exclude);
+    const isSelected = state.selectedDocIds.has(doc.id);
     const badgeText = isFolder ? "Folder" : (doc.file_type || "Note").toUpperCase();
     const pageText = isFolder ? "" : `${doc.page_count} ${doc.page_count === 1 ? 'page' : 'pages'}`;
     const weightSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7a3 3 0 0 1 6 0"></path><path d="M6 10h12l1.5 10a2 2 0 0 1-2 2H6.5a2 2 0 0 1-2-2L6 10z"></path><line x1="12" y1="13" x2="12" y2="16"></line><circle cx="12" cy="18.5" r="0.75" fill="currentColor"></circle></svg>`;
     const optimizeBadge = doc.needs_optimization ? `<span class="doc-badge doc-badge-optimize" title="Heavy file (>30MB or >150 pages). Optimize for reMarkable.">${weightSvg}</span>` : "";
 
     const element = document.createElement("div");
+    element.dataset.docId = doc.id;
+
+    const selectControlHtml = `
+      <label class="doc-select-hit" title="Select ${escapeHtml(doc.visible_name)}">
+        <input type="checkbox" class="doc-select-checkbox" ${isSelected ? "checked" : ""} aria-label="Select ${escapeHtml(doc.visible_name)}">
+      </label>
+    `;
 
     const menuHtml = `
       <div class="card-menu-wrapper">
@@ -1079,7 +1339,9 @@ function renderDocumentGrid(docs) {
             <span>${isFolder ? 'Open Folder' : 'Open & Read'}</span>
           </button>
           ${!isFolder ? `<a href="/?read=${doc.id}" target="_blank" rel="noopener" class="menu-item menu-item-read-tab" style="text-decoration: none; color: inherit;">${ICONS.readTab}<span>Read in New Tab</span></a>` : ""}
-          <button class="menu-item menu-item-move">${ICONS.folder}<span>Add to Folder...</span></button>
+          ${isFolder ? `<button class="menu-item menu-item-new-subfolder">${ICONS.folder}<span>New Subfolder...</span></button>` : ""}
+          <button class="menu-item menu-item-move">${ICONS.move}<span>Move to Folder...</span></button>
+          <button class="menu-item menu-item-select">${ICONS.check}<span>Select Multiple...</span></button>
           ${!isFolder ? `<button class="menu-item menu-item-optimize">${ICONS.optimize}<span>Optimize for reMarkable</span></button>` : ""}
           <button class="menu-item menu-item-exclude">
             ${isExcluded ? ICONS.check : ICONS.exclude}
@@ -1093,7 +1355,7 @@ function renderDocumentGrid(docs) {
     `;
 
     if (state.viewMode === "list") {
-      element.className = isFolder ? "doc-list-item doc-list-folder" : "doc-list-item";
+      element.className = `${isFolder ? "doc-list-item doc-list-folder" : "doc-list-item"}${isSelected ? " is-selected" : ""}`;
       let listIcon = "";
       if (isFolder) {
         listIcon = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`;
@@ -1106,6 +1368,7 @@ function renderDocumentGrid(docs) {
       }
 
       element.innerHTML = `
+        ${selectControlHtml}
         <div class="doc-list-icon">${listIcon}</div>
         <div class="doc-list-title-col">
           <div class="doc-list-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)}</div>
@@ -1119,9 +1382,10 @@ function renderDocumentGrid(docs) {
         </div>
       `;
     } else {
-      element.className = isFolder ? "doc-card doc-card-folder" : "doc-card";
+      element.className = `${isFolder ? "doc-card doc-card-folder" : "doc-card"}${isSelected ? " is-selected" : ""}`;
       if (isFolder) {
         element.innerHTML = `
+          ${selectControlHtml}
           <svg class="folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
           </svg>
@@ -1132,6 +1396,7 @@ function renderDocumentGrid(docs) {
         const isDark = state.appTheme === "dark";
         const thumbUrl = `/api/documents/${doc.id}/thumbnail?h=${encodeURIComponent(doc.doc_hash || "")}&dark=${isDark}&v=5`;
         element.innerHTML = `
+          ${selectControlHtml}
           <div class="doc-card-thumb"><img src="${thumbUrl}" data-doc-id="${escapeHtml(doc.id)}" data-doc-hash="${escapeHtml(doc.doc_hash || "")}" alt="${escapeHtml(doc.visible_name)} preview" loading="lazy" width="320" height="426"></div>
           <div class="doc-card-body">
             <div class="card-header-row">
@@ -1148,31 +1413,54 @@ function renderDocumentGrid(docs) {
       }
     }
 
+    // Selection checkbox handler (works inside or outside selection mode, supports Shift+Click range)
+    const selectHit = element.querySelector(".doc-select-hit");
+    const selectCheckbox = element.querySelector(".doc-select-checkbox");
+    if (selectHit && selectCheckbox) {
+      selectHit.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (e.target !== selectCheckbox) {
+          e.preventDefault();
+          toggleDocSelection(doc.id, { shiftKey: e.shiftKey });
+        }
+      });
+      selectCheckbox.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleDocSelection(doc.id, { shiftKey: e.shiftKey, forceChecked: selectCheckbox.checked });
+      });
+    }
+
     // Desktop Drag & Drop file and folder management (strictly ignored on mobile/touch)
     const isDesktop = !window.matchMedia("(pointer: coarse)").matches && window.innerWidth > 768;
     if (isDesktop) {
       element.setAttribute("draggable", "true");
 
       element.addEventListener("dragstart", (e) => {
-        if (e.target.closest(".card-menu-wrapper") || e.target.closest(".btn-card-menu")) {
+        if (e.target.closest(".card-menu-wrapper") || e.target.closest(".btn-card-menu") || e.target.closest(".doc-select-hit")) {
           e.preventDefault();
           return;
         }
+        const dragList = state.selectedDocIds.has(doc.id) && state.selectedDocIds.size > 1
+          ? getSelectedDocs()
+          : [doc];
+        state.draggedDocs = dragList;
         state.draggedDoc = {
           id: doc.id,
           name: doc.visible_name,
+          visible_name: doc.visible_name,
           type: doc.type,
           parent_id: doc.parent_id || state.currentFolder || ""
         };
         element.classList.add("is-dragging");
-        e.dataTransfer.setData("application/x-rmcompanion-doc", doc.id);
-        e.dataTransfer.setData("text/plain", doc.visible_name);
+        e.dataTransfer.setData("application/x-rmcompanion-doc", dragList.map((d) => d.id).join(","));
+        e.dataTransfer.setData("text/plain", dragList.length > 1 ? `${dragList.length} items` : doc.visible_name);
         e.dataTransfer.effectAllowed = "move";
       });
 
       element.addEventListener("dragend", () => {
         element.classList.remove("is-dragging");
         state.draggedDoc = null;
+        state.draggedDocs = [];
         document.querySelectorAll(".drag-over").forEach((d) => d.classList.remove("drag-over"));
         document.querySelectorAll(".breadcrumb-drop-target").forEach((b) => b.classList.remove("breadcrumb-drop-target"));
         if (el.docGrid) el.docGrid.classList.remove("grid-drop-active");
@@ -1182,11 +1470,14 @@ function renderDocumentGrid(docs) {
         element.addEventListener("dragover", (e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (state.draggedDoc && state.draggedDoc.id === doc.id) {
+          const dragged = state.draggedDocs && state.draggedDocs.length > 0
+            ? state.draggedDocs
+            : (state.draggedDoc ? [state.draggedDoc] : []);
+          if (dragged.length > 0 && dragged.every((d) => d.id === doc.id)) {
             e.dataTransfer.dropEffect = "none";
             return;
           }
-          e.dataTransfer.dropEffect = state.draggedDoc ? "move" : "copy";
+          e.dataTransfer.dropEffect = dragged.length > 0 ? "move" : "copy";
           element.classList.add("drag-over");
         });
 
@@ -1201,9 +1492,16 @@ function renderDocumentGrid(docs) {
           e.stopPropagation();
           element.classList.remove("drag-over");
 
-          if (state.draggedDoc) {
-            if (state.draggedDoc.id === doc.id) return;
-            await moveItemToFolder(state.draggedDoc.id, state.draggedDoc.name, doc.id, doc.visible_name);
+          const dragged = state.draggedDocs && state.draggedDocs.length > 0
+            ? state.draggedDocs
+            : (state.draggedDoc ? [state.draggedDoc] : []);
+          if (dragged.length > 0) {
+            const validDragged = dragged.filter((d) => d.id !== doc.id);
+            if (validDragged.length === 1) {
+              await moveItemToFolder(validDragged[0].id, validDragged[0].visible_name || validDragged[0].name, doc.id, doc.visible_name);
+            } else if (validDragged.length > 1) {
+              await executeBulkMove(validDragged, doc.id, doc.visible_name);
+            }
           } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
             await uploadExternalFiles(e.dataTransfer.files, doc.id, doc.visible_name);
           }
@@ -1211,9 +1509,14 @@ function renderDocumentGrid(docs) {
       }
     }
 
-    // Click on item body opens folder / document
+    // Click on item body toggles selection in Selection Mode, otherwise opens folder / document
     element.addEventListener("click", (e) => {
-      if (e.target.closest(".card-menu-wrapper")) return;
+      if (e.target.closest(".card-menu-wrapper") || e.target.closest(".doc-select-hit")) return;
+      if (state.selectionMode) {
+        e.preventDefault();
+        toggleDocSelection(doc.id, { shiftKey: e.shiftKey });
+        return;
+      }
       if (isFolder) {
         state.folderPath.push({ id: doc.id, name: doc.visible_name });
         navigateToFolder(doc.id);
@@ -1320,12 +1623,30 @@ function renderDocumentGrid(docs) {
       });
     }
 
+    const mNewSubfolder = element.querySelector(".menu-item-new-subfolder");
+    if (mNewSubfolder) {
+      mNewSubfolder.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuDropdown.style.display = "none";
+        openNewFolderModal({ id: doc.id, name: doc.visible_name });
+      });
+    }
+
     const mMove = element.querySelector(".menu-item-move");
     if (mMove) {
       mMove.addEventListener("click", (e) => {
         e.stopPropagation();
         menuDropdown.style.display = "none";
         openMoveFolderModal(doc);
+      });
+    }
+
+    const mSelect = element.querySelector(".menu-item-select");
+    if (mSelect) {
+      mSelect.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuDropdown.style.display = "none";
+        enterSelectionMode(doc.id);
       });
     }
 
@@ -1349,6 +1670,8 @@ function renderDocumentGrid(docs) {
       el.docGrid.appendChild(element);
     }
   });
+
+  updateSelectionUI();
 }
 
 // Close card menus on outside click
@@ -1404,6 +1727,10 @@ function openMobileActionTray(doc) {
 
   if (el.trayBtnOptimize) {
     el.trayBtnOptimize.style.display = !isFolder ? "flex" : "none";
+  }
+
+  if (el.trayBtnNewSubfolder) {
+    el.trayBtnNewSubfolder.style.display = isFolder ? "flex" : "none";
   }
 
   if (el.trayBtnExport) {
@@ -1523,12 +1850,30 @@ if (el.trayBtnExclude) {
   });
 }
 
+if (el.trayBtnNewSubfolder) {
+  el.trayBtnNewSubfolder.addEventListener("click", () => {
+    if (!selectedMobileDoc) return;
+    const doc = selectedMobileDoc;
+    closeMobileActionTray();
+    openNewFolderModal({ id: doc.id, name: doc.visible_name });
+  });
+}
+
 if (el.trayBtnMove) {
   el.trayBtnMove.addEventListener("click", () => {
     if (!selectedMobileDoc) return;
     const doc = selectedMobileDoc;
     closeMobileActionTray();
     openMoveFolderModal(doc);
+  });
+}
+
+if (el.trayBtnSelect) {
+  el.trayBtnSelect.addEventListener("click", () => {
+    if (!selectedMobileDoc) return;
+    const doc = selectedMobileDoc;
+    closeMobileActionTray();
+    enterSelectionMode(doc.id);
   });
 }
 
@@ -1541,36 +1886,432 @@ if (el.trayBtnDelete) {
   });
 }
 
-// --- Folder Management & Move / Add to Folder Controller ---
-let docBeingMoved = null;
+// --- Selection Mode & Bulk Move Controller ---
+const RECENT_MOVE_FOLDERS_KEY = "rmc_recent_move_folders";
+
+function announceBulkStatus(message) {
+  if (!el.bulkStatusLive) return;
+  el.bulkStatusLive.textContent = "";
+  requestAnimationFrame(() => {
+    if (el.bulkStatusLive) el.bulkStatusLive.textContent = message;
+  });
+}
+
+function getSelectedDocs() {
+  const byId = new Map((state.currentRenderedDocs || []).map((d) => [d.id, d]));
+  const result = [];
+  for (const id of state.selectedDocIds) {
+    const doc = byId.get(id);
+    if (doc) result.push(doc);
+  }
+  return result;
+}
+
+function enterSelectionMode(initialDocId = null) {
+  state.selectionMode = true;
+  if (initialDocId) {
+    state.selectedDocIds.add(initialDocId);
+    state.lastSelectedDocId = initialDocId;
+  }
+  syncSelectionClasses();
+  updateSelectionUI();
+  announceBulkStatus(initialDocId ? "Selection mode active, 1 item selected" : "Selection mode active");
+}
+
+function exitSelectionMode(announce = false) {
+  const wasActive = state.selectionMode || state.selectedDocIds.size > 0;
+  state.selectionMode = false;
+  state.selectedDocIds.clear();
+  state.lastSelectedDocId = null;
+  syncSelectionClasses();
+  updateSelectionUI();
+  if (announce && wasActive) announceBulkStatus("Selection cleared");
+}
+
+function toggleDocSelection(docId, { shiftKey = false, forceChecked = null } = {}) {
+  const docs = state.currentRenderedDocs || [];
+  if (shiftKey && state.lastSelectedDocId && state.lastSelectedDocId !== docId) {
+    const startIdx = docs.findIndex((d) => d.id === state.lastSelectedDocId);
+    const endIdx = docs.findIndex((d) => d.id === docId);
+    if (startIdx !== -1 && endIdx !== -1) {
+      const [lo, hi] = startIdx < endIdx ? [startIdx, endIdx] : [endIdx, startIdx];
+      const shouldSelect = forceChecked !== null ? forceChecked : !state.selectedDocIds.has(docId);
+      for (let i = lo; i <= hi; i += 1) {
+        if (shouldSelect) state.selectedDocIds.add(docs[i].id);
+        else state.selectedDocIds.delete(docs[i].id);
+      }
+      state.lastSelectedDocId = docId;
+      if (state.selectedDocIds.size > 0) state.selectionMode = true;
+      syncSelectionClasses();
+      updateSelectionUI();
+      return;
+    }
+  }
+
+  const nextChecked = forceChecked !== null ? forceChecked : !state.selectedDocIds.has(docId);
+  if (nextChecked) {
+    state.selectedDocIds.add(docId);
+    state.selectionMode = true;
+  } else {
+    state.selectedDocIds.delete(docId);
+  }
+  state.lastSelectedDocId = docId;
+  syncSelectionClasses();
+  updateSelectionUI();
+}
+
+function syncSelectionClasses() {
+  if (!el.docGrid) return;
+  el.docGrid.querySelectorAll("[data-doc-id]").forEach((card) => {
+    const id = card.dataset.docId;
+    const selected = state.selectedDocIds.has(id);
+    card.classList.toggle("is-selected", selected);
+    const cb = card.querySelector(".doc-select-checkbox");
+    if (cb && cb.checked !== selected) cb.checked = selected;
+  });
+}
+
+function updateSelectionUI() {
+  const docs = state.currentRenderedDocs || [];
+  const count = state.selectedDocIds.size;
+  const active = (state.selectionMode || count > 0) && state.currentView === "library";
+
+  if (el.libraryView) {
+    el.libraryView.classList.toggle("is-selecting", active);
+  }
+  document.documentElement.classList.toggle("has-bulk-bar", active);
+
+  if (el.btnSelectMode) {
+    el.btnSelectMode.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  if (el.bulkActionBar) {
+    el.bulkActionBar.hidden = !active;
+  }
+
+  if (el.bulkSelectedCount) {
+    el.bulkSelectedCount.textContent = `${count} selected`;
+  }
+
+  if (el.bulkSelectAll) {
+    const total = docs.length;
+    el.bulkSelectAll.checked = total > 0 && count === total;
+    el.bulkSelectAll.indeterminate = count > 0 && count < total;
+    el.bulkSelectAll.disabled = total === 0;
+  }
+
+  if (el.btnBulkMove) {
+    el.btnBulkMove.setAttribute("aria-disabled", count === 0 ? "true" : "false");
+  }
+
+  if (el.btnBulkMoveUp) {
+    const hasParent = state.folderPath.length > 1;
+    el.btnBulkMoveUp.hidden = !hasParent;
+    if (hasParent) {
+      const parentTarget = state.folderPath[state.folderPath.length - 2];
+      el.btnBulkMoveUp.textContent = parentTarget.id === "" ? "Move to Home" : `Move to "${parentTarget.name}"`;
+      el.btnBulkMoveUp.setAttribute("aria-disabled", count === 0 ? "true" : "false");
+    }
+  }
+
+  if (el.btnBulkSelectNotebooks) {
+    const selectableNotebooks = docs.filter(
+      (d) => d.type !== "CollectionType" && !(state.currentFolder === "" && (d.visible_name || "").trim().toLowerCase() === "tasks")
+    );
+    el.btnBulkSelectNotebooks.hidden = selectableNotebooks.length === 0;
+  }
+}
+
+if (el.btnSelectMode) {
+  el.btnSelectMode.addEventListener("click", () => {
+    if (state.selectionMode || state.selectedDocIds.size > 0) {
+      exitSelectionMode(true);
+    } else {
+      enterSelectionMode();
+    }
+  });
+}
+
+if (el.bulkSelectAll) {
+  el.bulkSelectAll.addEventListener("change", () => {
+    const docs = state.currentRenderedDocs || [];
+    if (el.bulkSelectAll.checked) {
+      docs.forEach((d) => state.selectedDocIds.add(d.id));
+    } else {
+      state.selectedDocIds.clear();
+    }
+    syncSelectionClasses();
+    updateSelectionUI();
+    announceBulkStatus(`${state.selectedDocIds.size} selected`);
+  });
+}
+
+if (el.btnBulkSelectNotebooks) {
+  el.btnBulkSelectNotebooks.addEventListener("click", () => {
+    const docs = state.currentRenderedDocs || [];
+    const notebooks = docs.filter(
+      (d) => d.type !== "CollectionType" && !(state.currentFolder === "" && (d.visible_name || "").trim().toLowerCase() === "tasks")
+    );
+    state.selectedDocIds.clear();
+    notebooks.forEach((d) => state.selectedDocIds.add(d.id));
+    state.selectionMode = true;
+    syncSelectionClasses();
+    updateSelectionUI();
+    announceBulkStatus(`Selected ${notebooks.length} ${notebooks.length === 1 ? "notebook" : "notebooks"}`);
+  });
+}
+
+if (el.btnBulkMove) {
+  el.btnBulkMove.addEventListener("click", () => {
+    if (el.btnBulkMove.getAttribute("aria-disabled") === "true") return;
+    const selected = getSelectedDocs();
+    if (selected.length === 0) return;
+    openMoveFolderModal(selected);
+  });
+}
+
+if (el.btnBulkMoveUp) {
+  el.btnBulkMoveUp.addEventListener("click", async () => {
+    if (el.btnBulkMoveUp.getAttribute("aria-disabled") === "true") return;
+    if (state.folderPath.length < 2) return;
+    const selected = getSelectedDocs();
+    if (selected.length === 0) return;
+    const parentTarget = state.folderPath[state.folderPath.length - 2];
+    await executeBulkMove(selected, parentTarget.id, parentTarget.name);
+  });
+}
+
+if (el.btnBulkCancel) {
+  el.btnBulkCancel.addEventListener("click", () => exitSelectionMode(true));
+}
+
+// Roving tabindex fallback for role="toolbar" when native focusgroup is unsupported
+if (el.bulkActionBar && !("focusGroup" in HTMLElement.prototype)) {
+  const getToolbarItems = () =>
+    Array.from(el.bulkActionBar.querySelectorAll("button:not([hidden]), input[type='checkbox']:not(:disabled)"))
+      .filter((node) => !node.closest("[hidden]"));
+
+  const syncToolbarTabStops = (activeNode = null) => {
+    const items = getToolbarItems();
+    const target = activeNode && items.includes(activeNode) ? activeNode : items[0];
+    items.forEach((item) => {
+      item.tabIndex = item === target ? 0 : -1;
+    });
+  };
+
+  syncToolbarTabStops();
+  el.bulkActionBar.addEventListener("focusin", ({ target }) => {
+    const items = getToolbarItems();
+    if (items.includes(target)) syncToolbarTabStops(target);
+  });
+  el.bulkActionBar.addEventListener("keydown", (e) => {
+    const items = getToolbarItems();
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement);
+    if (idx === -1) return;
+    const rtl = getComputedStyle(el.bulkActionBar).direction === "rtl";
+    let nextIdx = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + (rtl ? -1 : 1) + items.length) % items.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx + (rtl ? 1 : -1) + items.length) % items.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = items.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      syncToolbarTabStops(items[nextIdx]);
+      items[nextIdx].focus();
+    }
+  });
+}
+
+// --- Folder Management & Move / Bulk Move Dialog Controller ---
+let docsBeingMoved = [];
 let selectedTargetFolderId = null;
 let allLibraryFolders = [];
+let visibleMoveTargets = [];
 
-async function openMoveFolderModal(doc) {
+function getRecentMoveFolders() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECENT_MOVE_FOLDERS_KEY) || "[]");
+    return Array.isArray(raw) ? raw.slice(0, 4) : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordRecentMoveFolder(id, name) {
+  try {
+    const next = [{ id: id || "", name: name || "Home" }, ...getRecentMoveFolders().filter((f) => (f.id || "") !== (id || ""))].slice(0, 4);
+    localStorage.setItem(RECENT_MOVE_FOLDERS_KEY, JSON.stringify(next));
+  } catch (_) {}
+}
+
+function isProtectedTasksNotebook(doc) {
+  return doc && doc.type !== "CollectionType" && (doc.visible_name || "").trim().toLowerCase() === "tasks";
+}
+
+function computeInvalidMoveTargetIds(items) {
+  const invalidFolderIds = new Set();
+  const folderIds = items.filter((d) => d.type === "CollectionType").map((d) => d.id);
+  folderIds.forEach((fid) => invalidFolderIds.add(fid));
+  if (invalidFolderIds.size > 0) {
+    let added = true;
+    while (added) {
+      added = false;
+      allLibraryFolders.forEach((f) => {
+        if (!invalidFolderIds.has(f.id) && invalidFolderIds.has(f.parent_id)) {
+          invalidFolderIds.add(f.id);
+          added = true;
+        }
+      });
+    }
+  }
+  return invalidFolderIds;
+}
+
+function updateQuickFolderPlaceholder() {
+  if (!el.inputQuickNewFolder) return;
+  if (selectedTargetFolderId) {
+    const target = allLibraryFolders.find((f) => f.id === selectedTargetFolderId);
+    el.inputQuickNewFolder.placeholder = target
+      ? `New subfolder inside "${target.visible_name}"...`
+      : "New subfolder here...";
+  } else {
+    el.inputQuickNewFolder.placeholder = "New folder in Home...";
+  }
+}
+
+function selectMoveTarget(folderId, folderName) {
+  selectedTargetFolderId = folderId;
+  if (el.btnMoveFolderSubmit) {
+    el.btnMoveFolderSubmit.disabled = false;
+    const n = docsBeingMoved.length;
+    const destLabel = folderId === "" ? "Home" : `"${folderName}"`;
+    el.btnMoveFolderSubmit.textContent = n > 1 ? `Move ${n} Items to ${destLabel}` : `Move to ${destLabel}`;
+  }
+  if (el.folderTreeContainer) {
+    el.folderTreeContainer.querySelectorAll(".folder-tree-item").forEach((r) => {
+      const match = r.dataset.folderId === (folderId || "");
+      r.classList.toggle("selected", match);
+      r.setAttribute("aria-selected", match ? "true" : "false");
+    });
+  }
+  if (el.moveRecentChips) {
+    el.moveRecentChips.querySelectorAll(".move-recent-chip").forEach((c) => {
+      c.classList.toggle("selected", c.dataset.folderId === (folderId || ""));
+    });
+  }
+  updateQuickFolderPlaceholder();
+}
+
+function renderRecentMoveFolders(invalidFolderIds) {
+  if (!el.moveRecentSection || !el.moveRecentChips) return;
+  const folderById = new Map(allLibraryFolders.map((f) => [f.id, f]));
+  const recents = getRecentMoveFolders()
+    .map((entry) => {
+      if (!entry.id) return { id: "", name: "Home" };
+      const live = folderById.get(entry.id);
+      return live ? { id: live.id, name: live.visible_name } : null;
+    })
+    .filter((entry) => entry && !invalidFolderIds.has(entry.id));
+
+  if (recents.length === 0) {
+    el.moveRecentSection.hidden = true;
+    el.moveRecentChips.innerHTML = "";
+    return;
+  }
+
+  el.moveRecentSection.hidden = false;
+  el.moveRecentChips.innerHTML = "";
+  recents.forEach((entry) => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `move-recent-chip${selectedTargetFolderId === entry.id ? " selected" : ""}`;
+    chip.dataset.folderId = entry.id;
+    chip.textContent = entry.name;
+    chip.addEventListener("click", () => selectMoveTarget(entry.id, entry.name));
+    chip.addEventListener("dblclick", () => {
+      selectMoveTarget(entry.id, entry.name);
+      submitMoveFolderModal();
+    });
+    el.moveRecentChips.appendChild(chip);
+  });
+}
+
+async function openMoveFolderModal(docOrDocs) {
   if (!el.moveFolderModal) return;
-  docBeingMoved = doc;
+  const items = Array.isArray(docOrDocs) ? docOrDocs.filter(Boolean) : (docOrDocs ? [docOrDocs] : []);
+  if (items.length === 0) return;
+
+  docsBeingMoved = items;
   selectedTargetFolderId = null;
-  el.btnMoveFolderSubmit.disabled = true;
-  el.btnMoveFolderSubmit.textContent = "Move Here";
-  el.moveModalDocTitle.textContent = doc.visible_name;
+  if (el.btnMoveFolderSubmit) {
+    el.btnMoveFolderSubmit.disabled = true;
+    el.btnMoveFolderSubmit.textContent = items.length > 1 ? `Move ${items.length} Items` : "Move Here";
+  }
+  if (el.moveModalTitle) {
+    el.moveModalTitle.textContent = items.length > 1 ? `Move ${items.length} Items` : "Move to Folder";
+  }
+  if (el.moveModalDocTitle) {
+    el.moveModalDocTitle.textContent = items.length === 1
+      ? items[0].visible_name
+      : `${items.length} selected items`;
+  }
+  if (el.moveModalItemsPreview) {
+    if (items.length > 1) {
+      const preview = items.slice(0, 3);
+      const extra = items.length - preview.length;
+      el.moveModalItemsPreview.innerHTML =
+        preview.map((d) => `<span class="move-item-chip" title="${escapeHtml(d.visible_name)}"><span>${escapeHtml(d.visible_name)}</span></span>`).join("") +
+        (extra > 0 ? `<span class="move-item-chip"><span>+${extra} more</span></span>` : "");
+      el.moveModalItemsPreview.hidden = false;
+    } else {
+      el.moveModalItemsPreview.hidden = true;
+      el.moveModalItemsPreview.innerHTML = "";
+    }
+  }
+  if (el.moveModalWarning) {
+    const hasTasksNotebook = items.some(isProtectedTasksNotebook);
+    if (hasTasksNotebook) {
+      el.moveModalWarning.textContent = items.length === 1
+        ? "The Tasks notebook stays on Home and cannot be moved into a folder."
+        : "The Tasks notebook stays on Home and will be skipped when moving into a folder.";
+      el.moveModalWarning.hidden = false;
+    } else {
+      el.moveModalWarning.hidden = true;
+      el.moveModalWarning.textContent = "";
+    }
+  }
+
   if (el.inputQuickNewFolder) el.inputQuickNewFolder.value = "";
   if (el.inputFolderSearch) el.inputFolderSearch.value = "";
+  updateQuickFolderPlaceholder();
 
-  el.moveFolderModal.style.display = "flex";
+  if (typeof el.moveFolderModal.showModal === "function") {
+    if (!el.moveFolderModal.open) el.moveFolderModal.showModal();
+  } else {
+    el.moveFolderModal.setAttribute("open", "");
+  }
 
   try {
     const res = await fetch("/api/folders");
     if (!res.ok) return;
     allLibraryFolders = await res.json();
     renderFolderTree();
+    if (el.inputFolderSearch) el.inputFolderSearch.focus();
   } catch (err) {
     console.error("Failed to load folders", err);
   }
 }
 
 function closeMoveFolderModal() {
-  if (el.moveFolderModal) el.moveFolderModal.style.display = "none";
-  docBeingMoved = null;
+  if (el.moveFolderModal) {
+    if (typeof el.moveFolderModal.close === "function" && el.moveFolderModal.open) {
+      el.moveFolderModal.close();
+    } else {
+      el.moveFolderModal.removeAttribute("open");
+    }
+  }
+  docsBeingMoved = [];
   selectedTargetFolderId = null;
 }
 
@@ -1588,48 +2329,58 @@ function renderFolderTree() {
     parent_id: null,
   };
 
-  const isMovingCollection = docBeingMoved && docBeingMoved.type === "CollectionType";
-  const movingDocId = docBeingMoved ? docBeingMoved.id : null;
-  const currentParentId = docBeingMoved ? (docBeingMoved.parent_id || "") : "";
+  const invalidFolderIds = computeInvalidMoveTargetIds(docsBeingMoved);
+  const onlyTasksNotebook = docsBeingMoved.length === 1 && isProtectedTasksNotebook(docsBeingMoved[0]);
+  const parentSet = new Set(docsBeingMoved.map((d) => d.parent_id || ""));
+  const commonParentId = parentSet.size === 1 ? Array.from(parentSet)[0] : null;
 
-  // If moving a collection, prevent moving into itself or its descendants
-  const invalidFolderIds = new Set();
-  if (isMovingCollection && movingDocId) {
-    invalidFolderIds.add(movingDocId);
-    let added = true;
-    while (added) {
-      added = false;
-      allLibraryFolders.forEach((f) => {
-        if (!invalidFolderIds.has(f.id) && invalidFolderIds.has(f.parent_id)) {
-          invalidFolderIds.add(f.id);
-          added = true;
-        }
-      });
-    }
-  }
+  renderRecentMoveFolders(invalidFolderIds);
 
   const itemsToRender = [rootItem, ...allLibraryFolders].filter((item) => {
     if (!q) return true;
     return item.visible_name.toLowerCase().includes(q) || item.path.toLowerCase().includes(q);
   });
 
+  visibleMoveTargets = [];
+
+  if (itemsToRender.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "modal-hint";
+    empty.style.padding = "1rem";
+    empty.style.textAlign = "center";
+    empty.textContent = "No matching folders. Create one below.";
+    el.folderTreeContainer.appendChild(empty);
+    return;
+  }
+
   itemsToRender.forEach((item) => {
-    const isCurrent = currentParentId === item.id;
-    const isDisabled = isMovingCollection && invalidFolderIds.has(item.id);
+    const isCurrent = commonParentId !== null && commonParentId === item.id;
+    const isInvalidFolder = invalidFolderIds.has(item.id);
+    const isBlockedTasksDest = onlyTasksNotebook && item.id !== "";
+    const isDisabled = isInvalidFolder || isBlockedTasksDest;
     const isSelected = selectedTargetFolderId === item.id;
 
-    const row = document.createElement("div");
+    const row = document.createElement("button");
+    row.type = "button";
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", isSelected ? "true" : "false");
+    row.dataset.folderId = item.id;
     row.className = `folder-tree-item${isSelected ? " selected" : ""}${isDisabled ? " disabled" : ""}`;
+    row.disabled = isDisabled;
 
-    const indentPx = Math.min(item.depth * 18, 120);
+    const indentPx = Math.min((item.depth || 0) * 18, 120);
     row.style.paddingLeft = `${indentPx + 12}px`;
 
-    const icon = item.id === "" ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg>` : ICONS.folder;
+    const icon = item.id === ""
+      ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg>`
+      : ICONS.folder;
     let badge = "";
     if (isCurrent) {
-      badge = `<span class="folder-tree-badge">Current Location</span>`;
-    } else if (isDisabled) {
-      badge = `<span class="folder-tree-badge">Cannot move into itself</span>`;
+      badge = `<span class="folder-tree-badge">Current</span>`;
+    } else if (isInvalidFolder) {
+      badge = `<span class="folder-tree-badge">Selected folder</span>`;
+    } else if (isBlockedTasksDest) {
+      badge = `<span class="folder-tree-badge">Root only</span>`;
     }
 
     row.innerHTML = `
@@ -1639,17 +2390,133 @@ function renderFolderTree() {
     `;
 
     if (!isDisabled) {
+      visibleMoveTargets.push({ id: item.id, name: item.id === "" ? "Home" : item.visible_name, row });
       row.addEventListener("click", () => {
-        selectedTargetFolderId = item.id;
-        el.btnMoveFolderSubmit.disabled = false;
-        el.btnMoveFolderSubmit.textContent = item.id === "" ? "Move to Home" : `Move to "${item.visible_name}"`;
-        document.querySelectorAll(".folder-tree-item").forEach((r) => r.classList.remove("selected"));
-        row.classList.add("selected");
+        selectMoveTarget(item.id, item.id === "" ? "Home" : item.visible_name);
+      });
+      row.addEventListener("dblclick", () => {
+        selectMoveTarget(item.id, item.id === "" ? "Home" : item.visible_name);
+        submitMoveFolderModal();
       });
     }
 
     el.folderTreeContainer.appendChild(row);
   });
+}
+
+async function undoMoveBatch(movedItems) {
+  if (!Array.isArray(movedItems) || movedItems.length === 0) return;
+  try {
+    const res = await fetch("/api/documents/bulk-move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        moves: movedItems.map((m) => ({ doc_id: m.id, parent_id: m.previous_parent_id || "" })),
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || "Failed to undo move", "error");
+      return;
+    }
+    const data = await res.json();
+    const restoredCount = data.result ? data.result.moved_count : movedItems.length;
+    showToast(`Restored ${restoredCount} ${restoredCount === 1 ? "item" : "items"}`, "success");
+    announceBulkStatus(`Restored ${restoredCount} items`);
+    await fetchDocuments();
+  } catch (err) {
+    console.error("Failed to undo move", err);
+    showToast("Error undoing move", "error");
+  }
+}
+
+async function executeBulkMove(items, targetFolderId, targetFolderName, { exitSelect = true } = {}) {
+  if (!Array.isArray(items) || items.length === 0) return false;
+  const destName = targetFolderId ? (targetFolderName || "folder") : "Home";
+
+  try {
+    const res = await fetch("/api/documents/bulk-move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        doc_ids: items.map((d) => d.id),
+        parent_id: targetFolderId || "",
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || "Failed to move items", "error");
+      return false;
+    }
+    const data = await res.json();
+    const result = data.result || {};
+    const moved = result.moved || [];
+    const errors = result.errors || [];
+    const skipped = result.skipped || [];
+
+    if (moved.length > 0) {
+      recordRecentMoveFolder(targetFolderId || "", destName);
+      if (state.currentDoc && moved.some((m) => m.id === state.currentDoc.id)) {
+        state.currentDoc.parent_id = targetFolderId || "";
+      }
+      // If the currently open folder itself was moved, return cleanly to Home
+      if (state.currentFolder && moved.some((m) => m.id === state.currentFolder)) {
+        state.folderPath = [{ id: "", name: "Home" }];
+        state.currentFolder = "";
+        renderBreadcrumbs();
+        updateFolderExclusionButton();
+      }
+    }
+
+    if (exitSelect && state.selectionMode) {
+      exitSelectionMode(false);
+    }
+
+    if (moved.length > 0) {
+      const label = moved.length === 1
+        ? `Moved "${moved[0].visible_name}" to ${destName}`
+        : `Moved ${moved.length} items to ${destName}`;
+      const suffix = errors.length > 0 ? ` (${errors.length} skipped)` : "";
+      showToast(`${label}${suffix}`, errors.length > 0 ? "warning" : "success", 7000, {
+        actionLabel: "Undo",
+        onAction: () => undoMoveBatch(moved),
+      });
+      announceBulkStatus(`${label}${suffix}`);
+    } else if (errors.length > 0) {
+      showToast(errors[0].error || "Could not move selected items", "error");
+    } else if (skipped.length > 0) {
+      showToast(
+        skipped.length === 1 ? `Already in ${destName}` : `All ${skipped.length} items are already in ${destName}`,
+        "info"
+      );
+    }
+
+    await fetchDocuments();
+    return moved.length > 0;
+  } catch (err) {
+    console.error("Failed to bulk move items", err);
+    showToast("Error moving items", "error");
+    return false;
+  }
+}
+
+async function submitMoveFolderModal() {
+  if (!docsBeingMoved.length || selectedTargetFolderId === null) return;
+  const itemsToMove = [...docsBeingMoved];
+  const targetId = selectedTargetFolderId;
+  const targetObj = allLibraryFolders.find((f) => f.id === targetId);
+  const targetName = targetId === "" ? "Home" : (targetObj ? targetObj.visible_name : "folder");
+
+  if (el.btnMoveFolderSubmit) {
+    el.btnMoveFolderSubmit.disabled = true;
+    el.btnMoveFolderSubmit.textContent = "Moving...";
+  }
+  try {
+    closeMoveFolderModal();
+    await executeBulkMove(itemsToMove, targetId, targetName, { exitSelect: true });
+  } finally {
+    if (el.btnMoveFolderSubmit) el.btnMoveFolderSubmit.disabled = false;
+  }
 }
 
 if (el.btnMoveFolderClose) {
@@ -1661,64 +2528,68 @@ if (el.btnMoveFolderCancel) {
 }
 
 if (el.moveFolderModal) {
-  el.moveFolderModal.addEventListener("click", (e) => {
-    if (e.target === el.moveFolderModal) closeMoveFolderModal();
+  el.moveFolderModal.addEventListener("close", () => {
+    el.moveFolderModal.returnValue = "";
+    docsBeingMoved = [];
+    selectedTargetFolderId = null;
   });
+
+  // Fallback light-dismiss for browsers without <dialog closedby="any">
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutsideDialog = (e) => {
+      const r = el.moveFolderModal.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    el.moveFolderModal.addEventListener("pointerdown", (e) => {
+      pressedOutside = isOutsideDialog(e);
+    });
+    el.moveFolderModal.addEventListener("pointerup", (e) => {
+      if (pressedOutside && isOutsideDialog(e)) closeMoveFolderModal();
+    });
+  }
 }
 
 if (el.inputFolderSearch) {
   el.inputFolderSearch.addEventListener("input", renderFolderTree);
+  el.inputFolderSearch.addEventListener("keydown", (e) => {
+    if (!visibleMoveTargets.length) return;
+    const currentIdx = visibleMoveTargets.findIndex((t) => t.id === selectedTargetFolderId);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const next = visibleMoveTargets[(currentIdx + 1) % visibleMoveTargets.length];
+      selectMoveTarget(next.id, next.name);
+      next.row.scrollIntoView({ block: "nearest" });
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const prev = visibleMoveTargets[(currentIdx - 1 + visibleMoveTargets.length) % visibleMoveTargets.length];
+      selectMoveTarget(prev.id, prev.name);
+      prev.row.scrollIntoView({ block: "nearest" });
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (selectedTargetFolderId === null && visibleMoveTargets.length > 0) {
+        selectMoveTarget(visibleMoveTargets[0].id, visibleMoveTargets[0].name);
+      }
+      if (selectedTargetFolderId !== null) {
+        submitMoveFolderModal();
+      }
+    }
+  });
 }
 
 if (el.btnMoveFolderSubmit) {
-  el.btnMoveFolderSubmit.addEventListener("click", async () => {
-    if (!docBeingMoved || selectedTargetFolderId === null) return;
-    try {
-      el.btnMoveFolderSubmit.disabled = true;
-      el.btnMoveFolderSubmit.textContent = "Moving...";
-      const res = await fetch(`/api/documents/${docBeingMoved.id}/move`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ parent_id: selectedTargetFolderId }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        showToast(err.detail || "Failed to move item", "error");
-        return;
-      }
-      closeMoveFolderModal();
-      showToast("Item moved successfully", "success");
-      await fetchDocuments();
-    } catch (err) {
-      console.error("Failed to move item", err);
-      showToast("Error moving item", "error");
-    } finally {
-      if (el.btnMoveFolderSubmit) el.btnMoveFolderSubmit.disabled = false;
-    }
-  });
+  el.btnMoveFolderSubmit.addEventListener("click", submitMoveFolderModal);
 }
 
 // --- Desktop Drag & Drop Handlers ---
 async function moveItemToFolder(docId, docTitle, targetFolderId, targetFolderName) {
   if (!docId || docId === targetFolderId) return;
-  showToast(`Moving "${docTitle}" to "${targetFolderName}"...`, "info");
-  try {
-    const res = await fetch(`/api/documents/${docId}/move`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ parent_id: targetFolderId }),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      showToast(err.detail || "Failed to move item", "error");
-      return;
-    }
-    showToast(`Moved "${docTitle}" to "${targetFolderName}"`, "success");
-    await fetchDocuments();
-  } catch (err) {
-    console.error("Failed to move item", err);
-    showToast("Error moving item", "error");
-  }
+  await executeBulkMove(
+    [{ id: docId, visible_name: docTitle }],
+    targetFolderId,
+    targetFolderName,
+    { exitSelect: false }
+  );
 }
 
 async function uploadExternalFiles(fileList, targetFolderId, targetFolderName) {
@@ -1805,9 +2676,13 @@ if (el.formQuickNewFolder) {
   el.formQuickNewFolder.addEventListener("submit", async (e) => {
     e.preventDefault();
     const name = (el.inputQuickNewFolder.value || "").trim();
-    if (!name) return;
+    if (!name) {
+      el.inputQuickNewFolder?.focus();
+      return;
+    }
+    if (el.btnQuickCreateFolder) el.btnQuickCreateFolder.disabled = true;
     try {
-      const parentId = selectedTargetFolderId !== null ? selectedTargetFolderId : (docBeingMoved ? docBeingMoved.parent_id : "");
+      const parentId = selectedTargetFolderId !== null ? selectedTargetFolderId : (state.currentFolder || "");
       const res = await fetch("/api/folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1821,35 +2696,117 @@ if (el.formQuickNewFolder) {
       const data = await res.json();
       el.inputQuickNewFolder.value = "";
       const treeRes = await fetch("/api/folders");
-      allLibraryFolders = await treeRes.json();
+      if (treeRes.ok) allLibraryFolders = await treeRes.json();
       selectedTargetFolderId = data.folder.id;
       renderFolderTree();
-      el.btnMoveFolderSubmit.disabled = false;
-      el.btnMoveFolderSubmit.textContent = `Move to "${data.folder.visible_name}"`;
+      selectMoveTarget(data.folder.id, data.folder.visible_name);
+      showToast(`Created folder "${data.folder.visible_name}"`, "success");
     } catch (err) {
       console.error("Failed to create folder", err);
+      showToast("Error creating folder", "error");
+    } finally {
+      if (el.btnQuickCreateFolder) el.btnQuickCreateFolder.disabled = false;
     }
   });
 }
 
-// Standalone New Folder Modal
-function openNewFolderModal() {
-  if (!el.newFolderModal) return;
-  if (el.inputNewFolderName) el.inputNewFolderName.value = "";
-  const currentFolderName = state.folderPath.length > 0 ? state.folderPath[state.folderPath.length - 1].name : "Home";
-  if (el.newFolderLocationHint) {
-    el.newFolderLocationHint.textContent = `Location: ${currentFolderName}`;
+// Standalone New Folder / Subfolder Native Dialog
+function updateNewFolderLocationHint() {
+  if (!el.newFolderLocationHint || !el.selectNewFolderParent) return;
+  const opt = el.selectNewFolderParent.options[el.selectNewFolderParent.selectedIndex];
+  const label = opt ? opt.dataset.path || opt.textContent.trim() : "Home";
+  const isSub = Boolean(el.selectNewFolderParent.value);
+  el.newFolderLocationHint.textContent = isSub ? `Subfolder inside: ${label}` : "Location: Home (Root Library)";
+  if (el.newFolderModalTitle) {
+    el.newFolderModalTitle.textContent = isSub ? "Create New Subfolder" : "Create New Folder";
   }
-  el.newFolderModal.style.display = "flex";
+  if (el.btnNewFolderSubmit) {
+    el.btnNewFolderSubmit.textContent = isSub ? "Create Subfolder" : "Create Folder";
+  }
+}
+
+async function openNewFolderModal(parentOverride = null) {
+  if (!el.newFolderModal) return;
+  const targetParentId = parentOverride && typeof parentOverride.id === "string"
+    ? parentOverride.id
+    : (state.currentFolder || "");
+
+  if (el.inputNewFolderName) {
+    el.inputNewFolderName.value = "";
+    el.inputNewFolderName.removeAttribute("aria-invalid");
+  }
+  if (el.newFolderError) {
+    el.newFolderError.hidden = true;
+    el.newFolderError.textContent = "";
+  }
+  if (el.btnNewFolderSubmit) el.btnNewFolderSubmit.disabled = false;
+
+  if (el.selectNewFolderParent) {
+    el.selectNewFolderParent.innerHTML = `<option value="" data-path="Home">Home (Root Library)</option>`;
+    if (targetParentId && parentOverride?.name) {
+      const provisional = document.createElement("option");
+      provisional.value = targetParentId;
+      provisional.dataset.path = parentOverride.name;
+      provisional.textContent = parentOverride.name;
+      provisional.selected = true;
+      el.selectNewFolderParent.appendChild(provisional);
+    }
+    el.selectNewFolderParent.value = targetParentId;
+    updateNewFolderLocationHint();
+  }
+
+  if (typeof el.newFolderModal.showModal === "function") {
+    if (!el.newFolderModal.open) el.newFolderModal.showModal();
+  } else {
+    el.newFolderModal.setAttribute("open", "");
+  }
   if (el.inputNewFolderName) el.inputNewFolderName.focus();
+
+  if (el.selectNewFolderParent) {
+    try {
+      const res = await fetch("/api/folders");
+      if (res.ok) {
+        const folders = await res.json();
+        allLibraryFolders = folders;
+        el.selectNewFolderParent.innerHTML = `<option value="" data-path="Home">Home (Root Library)</option>`;
+        folders.forEach((f) => {
+          const opt = document.createElement("option");
+          opt.value = f.id;
+          opt.dataset.path = f.path || f.visible_name || f.name || "";
+          const prefix = f.depth > 0 ? "— ".repeat(f.depth) : "";
+          opt.textContent = `${prefix}${f.visible_name || f.name || "Untitled Folder"}`;
+          el.selectNewFolderParent.appendChild(opt);
+        });
+        el.selectNewFolderParent.value = targetParentId;
+        updateNewFolderLocationHint();
+      }
+    } catch (err) {
+      console.debug("Failed to load folders for New Folder dialog", err);
+    }
+  }
 }
 
 function closeNewFolderModal() {
-  if (el.newFolderModal) el.newFolderModal.style.display = "none";
+  if (!el.newFolderModal) return;
+  if (typeof el.newFolderModal.close === "function" && el.newFolderModal.open) {
+    el.newFolderModal.close();
+  } else {
+    el.newFolderModal.removeAttribute("open");
+  }
 }
 
-if (el.btnNewFolder) {
-  el.btnNewFolder.addEventListener("click", openNewFolderModal);
+if (el.selectNewFolderParent) {
+  el.selectNewFolderParent.addEventListener("change", updateNewFolderLocationHint);
+}
+
+if (el.inputNewFolderName) {
+  el.inputNewFolderName.addEventListener("input", () => {
+    el.inputNewFolderName.removeAttribute("aria-invalid");
+    if (el.newFolderError) {
+      el.newFolderError.hidden = true;
+      el.newFolderError.textContent = "";
+    }
+  });
 }
 
 if (el.btnNewFolderClose) {
@@ -1861,33 +2818,77 @@ if (el.btnNewFolderCancel) {
 }
 
 if (el.newFolderModal) {
-  el.newFolderModal.addEventListener("click", (e) => {
-    if (e.target === el.newFolderModal) closeNewFolderModal();
+  el.newFolderModal.addEventListener("close", () => {
+    el.newFolderModal.returnValue = "";
   });
+
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutsideDialog = (e) => {
+      const r = el.newFolderModal.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    let pressedOutside = false;
+    el.newFolderModal.addEventListener("pointerdown", (e) => {
+      pressedOutside = isOutsideDialog(e);
+    });
+    el.newFolderModal.addEventListener("pointerup", (e) => {
+      if (pressedOutside && isOutsideDialog(e)) closeNewFolderModal();
+    });
+  }
 }
 
 if (el.formNewFolder) {
   el.formNewFolder.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const name = (el.inputNewFolderName.value || "").trim();
-    if (!name) return;
+    const name = (el.inputNewFolderName?.value || "").trim();
+    if (!name) {
+      if (el.inputNewFolderName) {
+        el.inputNewFolderName.setAttribute("aria-invalid", "true");
+        el.inputNewFolderName.focus();
+      }
+      if (el.newFolderError) {
+        el.newFolderError.textContent = "Please enter a folder name.";
+        el.newFolderError.hidden = false;
+      }
+      return;
+    }
+
+    const parentId = el.selectNewFolderParent ? el.selectNewFolderParent.value : (state.currentFolder || "");
+    const parentLabel = el.selectNewFolderParent
+      ? (el.selectNewFolderParent.options[el.selectNewFolderParent.selectedIndex]?.dataset.path || "Home")
+      : "Home";
+
+    if (el.btnNewFolderSubmit) el.btnNewFolderSubmit.disabled = true;
     try {
       const res = await fetch("/api/folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, parent_id: state.currentFolder }),
+        body: JSON.stringify({ name, parent_id: parentId }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        showToast(err.detail || "Failed to create folder", "error");
+        const msg = err.detail || "Failed to create folder";
+        if (el.newFolderError) {
+          el.newFolderError.textContent = msg;
+          el.newFolderError.hidden = false;
+        }
+        showToast(msg, "error");
         return;
       }
       closeNewFolderModal();
-      showToast(`Folder "${name}" created`, "success");
+      const msg = parentId ? `Subfolder "${name}" created in ${parentLabel}` : `Folder "${name}" created`;
+      showToast(msg, "success");
+      announceBulkStatus(msg);
       await fetchDocuments();
     } catch (err) {
       console.error("Failed to create folder", err);
+      if (el.newFolderError) {
+        el.newFolderError.textContent = "Network error while creating folder.";
+        el.newFolderError.hidden = false;
+      }
       showToast("Error creating folder", "error");
+    } finally {
+      if (el.btnNewFolderSubmit) el.btnNewFolderSubmit.disabled = false;
     }
   });
 }
@@ -1924,7 +2925,7 @@ function openReaderOptionsTray() {
     el.trayReaderDarkLabel.textContent = `Inverted Dark Mode: ${state.pageDarkMode ? "On" : "Off"}`;
   }
   if (el.trayReaderFitLabel) {
-    el.trayReaderFitLabel.textContent = `Fit Mode: ${state.fitMode === "width" ? "Fit Width" : "Fit Page"}`;
+    el.trayReaderFitLabel.textContent = `Fit Mode: ${state.fitMode === "fit-width" ? "Fit Width" : "Fit Page"}`;
   }
   updateTwoPageControls();
   if (el.trayReaderExcludeLabel) {
@@ -1990,6 +2991,13 @@ if (el.trayReaderFitToggle) {
   });
 }
 
+if (el.trayReaderMove) {
+  el.trayReaderMove.addEventListener("click", () => {
+    closeReaderOptionsTray();
+    if (state.currentDoc) openMoveFolderModal(state.currentDoc);
+  });
+}
+
 if (el.trayReaderConvert) {
   el.trayReaderConvert.addEventListener("click", () => {
     closeReaderOptionsTray();
@@ -2040,6 +3048,7 @@ el.filterTabs.forEach((tab) => {
 });
 
 // --- Reader View & Page Preloading ---
+const MAX_PAGE_SVG_CACHE = 20;
 const pageSvgCache = new Map();
 let preloadTimer = null;
 let pageRenderToken = 0;
@@ -2047,10 +3056,20 @@ let sidePanelTab = "toc";
 
 async function fetchPageSvg(docId, pageIdx, darkMode) {
   const key = `${docId}_${pageIdx}_${darkMode}`;
-  if (pageSvgCache.has(key)) return pageSvgCache.get(key);
-  const res = await fetch(`/api/documents/${docId}/pages/${pageIdx}/svg?dark=${darkMode}&v=5`);
+  if (pageSvgCache.has(key)) {
+    const hit = pageSvgCache.get(key);
+    // Refresh recency for LRU eviction
+    pageSvgCache.delete(key);
+    pageSvgCache.set(key, hit);
+    return hit;
+  }
+  const res = await fetch(`/api/documents/${docId}/pages/${pageIdx}/svg?dark=${darkMode}&v=6`);
   if (!res.ok) throw new Error("Failed to render page");
   const svg = await res.text();
+  if (pageSvgCache.size >= MAX_PAGE_SVG_CACHE) {
+    const oldestKey = pageSvgCache.keys().next().value;
+    if (oldestKey !== undefined) pageSvgCache.delete(oldestKey);
+  }
   pageSvgCache.set(key, svg);
   return svg;
 }
@@ -2076,9 +3095,111 @@ function preloadAdjacentPages(docId, currentPageIdx, totalPages, darkMode) {
   }, 160);
 }
 
+let scrollReaderObserver = null;
+let scrollReaderCleanup = null;
+function stopScrollReader() {
+  scrollReaderObserver?.disconnect();
+  scrollReaderObserver = null;
+  scrollReaderCleanup?.();
+  scrollReaderCleanup = null;
+}
+
+function startScrollReader() {
+  const doc = state.currentDoc;
+  const dark = state.pageDarkMode;
+  const total = readerPageCount();
+  const start = Math.min(state.currentPageIdx, total - 1);
+  ++pageRenderToken; // Discard any pending paginated render.
+  const wrapper = el.readerCanvasWrapper;
+  wrapper.replaceChildren();
+  let active = true;
+  const urls = new Map();
+  const pending = new Set();
+  const nearby = new Set();
+  const slots = Array.from({ length: total }, (_, i) => {
+    const slot = document.createElement("div");
+    slot.className = "continuous-page";
+    slot.dataset.page = i;
+    slot.setAttribute("aria-label", `Page ${i + 1}`);
+    wrapper.appendChild(slot);
+    return slot;
+  });
+  const load = async (slot) => {
+    if (pending.has(slot) || urls.has(slot)) return;
+    pending.add(slot);
+    try {
+      const svg = await fetchPageSvg(doc.id, Number(slot.dataset.page), dark);
+      if (!active || !nearby.has(slot)) return;
+      const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+      urls.set(slot, url);
+      const img = document.createElement("img");
+      img.alt = `Page ${Number(slot.dataset.page) + 1}`;
+      img.src = url;
+      slot.replaceChildren(img);
+    } catch (_) {
+      if (active && nearby.has(slot)) {
+        const retry = document.createElement("button");
+        retry.textContent = "Page unavailable — tap to retry";
+        retry.onclick = () => load(slot);
+        slot.replaceChildren(retry);
+      }
+    } finally { pending.delete(slot); }
+  };
+  scrollReaderObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      const slot = entry.target;
+      if (entry.isIntersecting) { nearby.add(slot); load(slot); }
+      else {
+        nearby.delete(slot);
+        if (urls.has(slot)) URL.revokeObjectURL(urls.get(slot));
+        urls.delete(slot);
+        slot.replaceChildren();
+      }
+    }
+  }, { root: el.readerContent, rootMargin: "100% 0px" });
+  slots.forEach((slot) => scrollReaderObserver.observe(slot));
+  let frame = 0;
+  const updatePosition = () => {
+    frame = 0;
+    if (!active) return;
+    const top = el.readerContent.getBoundingClientRect().top;
+    const slot = slots.find((item) => item.getBoundingClientRect().bottom > top + 80);
+    if (!slot) return;
+    state.currentPageIdx = Number(slot.dataset.page);
+    if (el.readerPageCurrent) el.readerPageCurrent.textContent = String(state.currentPageIdx + 1);
+    if (el.readerPageTotal) el.readerPageTotal.textContent = String(total);
+    if (el.readerScrubber) { el.readerScrubber.max = total; el.readerScrubber.value = state.currentPageIdx + 1; }
+    el.btnPagePrev.disabled = state.currentPageIdx === 0;
+    el.btnPageNext.disabled = state.currentPageIdx === total - 1;
+  };
+  const onScroll = () => { if (!frame) frame = requestAnimationFrame(updatePosition); };
+  el.readerContent.addEventListener("scroll", onScroll, { passive: true });
+  scrollReaderCleanup = () => {
+    active = false;
+    cancelAnimationFrame(frame);
+    el.readerContent.removeEventListener("scroll", onScroll);
+    urls.forEach((url) => URL.revokeObjectURL(url));
+  };
+  slots[start]?.scrollIntoView({ block: "start" });
+  updatePosition();
+}
+
 function renderPages(svgTexts) {
   el.readerCanvasWrapper.innerHTML = svgTexts.join("");
-  el.readerCanvasWrapper.querySelectorAll(":scope > svg").forEach((svgEl) => svgEl.classList.add("reader-canvas"));
+  let hasTallPage = false;
+  el.readerCanvasWrapper.querySelectorAll(":scope > svg").forEach((svgEl) => {
+    svgEl.classList.add("reader-canvas");
+    const vb = (svgEl.getAttribute("viewBox") || "").trim().split(/\s+/).map(Number);
+    const w = vb.length === 4 && vb[2] > 0 ? vb[2] : Number(svgEl.getAttribute("width")) || 0;
+    const h = vb.length === 4 && vb[3] > 0 ? vb[3] : Number(svgEl.getAttribute("height")) || 0;
+    // Standard reMarkable portrait ratio is 4:3 (~1.33); taller SVGs are vertically scrolled infinite pages.
+    if (w > 0 && h / w > 1.55) {
+      svgEl.classList.add("tall-page");
+      hasTallPage = true;
+    }
+  });
+  el.readerCanvasWrapper.classList.toggle("has-tall-page", hasTallPage);
+  el.readerView?.classList.toggle("has-tall-page", hasTallPage);
 }
 
 // --- Page navigation (single page or two-page spread) ---
@@ -2091,12 +3212,13 @@ function readerStep() {
   return state.currentDoc?.two_page ? 2 : 1;
 }
 
-// Spreads pair pages (1,2), (3,4)... like the Android app, so a spread starts on an even index.
-// With "cover page alone" the cover stands by itself and spreads are (2,3), (4,5)...
+// By default ("cover page alone" on), page 1 stands alone as the front cover and spreads pair (2,3), (4,5)...
+// Turning "Cover page alone" off pairs pages (1,2), (3,4)... from page 1.
 function spreadStart(idx) {
   const doc = state.currentDoc;
-  if (!doc?.two_page) return idx;
-  if (doc.cover_alone) return idx <= 0 ? 0 : idx - ((idx - 1) % 2);
+  if (state.pageTurnMode === "scroll" || !doc?.two_page) return idx;
+  const coverAlone = doc.cover_alone !== false;
+  if (coverAlone) return idx <= 0 ? 0 : idx - ((idx - 1) % 2);
   return idx - (idx % 2);
 }
 
@@ -2104,7 +3226,8 @@ function spreadStart(idx) {
 function spreadPages(start) {
   const doc = state.currentDoc;
   const total = readerPageCount();
-  const alone = !doc?.two_page || start + 1 >= total || (doc.cover_alone && start === 0);
+  const coverAlone = doc?.cover_alone !== false;
+  const alone = state.pageTurnMode === "scroll" || !doc?.two_page || start + 1 >= total || (coverAlone && start === 0);
   return alone ? [start] : [start, start + 1];
 }
 
@@ -2118,7 +3241,10 @@ function goToPage(idx) {
   const target = spreadStart(Math.max(0, Math.min(idx, readerPageCount() - 1)));
   if (target === state.currentPageIdx) return false;
   state.currentPageIdx = target;
-  loadCurrentPage();
+  if (state.pageTurnMode === "scroll" && scrollReaderObserver) {
+    hideHud();
+    el.readerCanvasWrapper.children[target]?.scrollIntoView({ block: "start" });
+  } else loadCurrentPage();
   return true;
 }
 
@@ -2131,7 +3257,7 @@ function updateTwoPageControls() {
   const doc = state.currentDoc;
   const on = Boolean(doc?.two_page);
   const rtl = Boolean(doc?.rtl);
-  const cover = Boolean(doc?.cover_alone);
+  const cover = doc?.cover_alone !== false;
   const marked = currentBookmarkPage() !== undefined;
   el.readerView.classList.toggle("two-page", on);
   el.readerView.classList.toggle("rtl", rtl);
@@ -2201,13 +3327,22 @@ function toggleBookmark() {
   saveViewPrefs(doc, { bookmarks: doc.bookmarks });
 }
 
+let readerRequest = 0;
+let taskSourceFocus = null;
+
 async function openReader(docId, initialPageIdx = null) {
+  const request = ++readerRequest;
+  const source = document.activeElement?.closest(".task-source-link");
   try {
     const res = await fetch(`/api/documents/${docId}`);
     if (!res.ok) return;
     const doc = await res.json();
+    if (request !== readerRequest) return;
 
     state.currentDoc = doc;
+    applyPageTurnMode(doc.page_turn_mode ?? localStorage.getItem("rmc_page_turn_mode") ?? "both", false);
+    state.pageDarkMode = doc.page_dark_mode ?? true;
+    applyFitMode(doc.fit_mode ?? "fit-page");
     // Determine effective starting page: resume at doc.last_opened_page if not explicitly specified
     let startingPage = 0;
     if (initialPageIdx !== null && initialPageIdx !== undefined && !isNaN(initialPageIdx)) {
@@ -2229,16 +3364,21 @@ async function openReader(docId, initialPageIdx = null) {
       el.btnReaderOpenTab.href = `/?read=${docId}&page=${startingPage}`;
     }
     el.readerView.style.display = "flex";
+    if (state.currentView === "tasks") {
+      taskSourceFocus = source || taskSourceFocus;
+      el.btnReaderClose.focus({ preventScroll: true });
+    }
     updatePageDarkToggle();
-    loadCurrentPage();
-
     try {
       const url = new URL(window.location.href);
+      const fromTasks = state.currentView === "tasks" && !url.searchParams.has("read") && !url.searchParams.has("doc");
       url.searchParams.set("read", docId);
       if (startingPage > 0) url.searchParams.set("page", startingPage);
       else url.searchParams.delete("page");
-      window.history.replaceState({ docId, pageIdx: startingPage }, "", url.toString());
+      if (fromTasks) history.pushState({ fromTasks: true, docId, pageIdx: startingPage }, "", url);
+      else history.replaceState({ ...history.state, docId, pageIdx: startingPage }, "", url);
     } catch (_) {}
+    loadCurrentPage();
   } catch (e) {
     console.error("Failed to open document", e);
   }
@@ -2276,9 +3416,6 @@ window.addEventListener("beforeunload", handlePageUnload);
 function updateReaderExclusionState() {
   if (!state.currentDoc) return;
   const isExcluded = state.currentDoc.exclude_from_search || state.currentDoc.effective_exclude;
-  if (el.readerExcludeBadge) {
-    el.readerExcludeBadge.style.display = "none";
-  }
   if (el.btnReaderExcludeToggle) {
     el.btnReaderExcludeToggle.innerHTML = `
       ${isExcluded ? ICONS.check : ICONS.exclude}
@@ -2316,13 +3453,24 @@ el.btnReaderExcludeToggle.addEventListener("click", async () => {
   }
 });
 
+if (el.btnReaderMove) {
+  el.btnReaderMove.addEventListener("click", () => {
+    if (!state.currentDoc) return;
+    if (el.readerMoreMenuDesktop) el.readerMoreMenuDesktop.style.display = "none";
+    openMoveFolderModal(state.currentDoc);
+  });
+}
+
 el.btnReaderConvert.addEventListener("click", () => {
   if (!state.currentDoc) return;
   if (el.readerMoreMenuDesktop) el.readerMoreMenuDesktop.style.display = "none";
   openConverterModal(state.currentDoc.id, state.currentDoc.visible_name);
 });
 
-function closeReader() {
+function closeReader(updateHistory = true) {
+  ++readerRequest;
+  stopScrollReader();
+  pageSvgCache.clear();
   if (state.currentDoc) {
     const docId = state.currentDoc.id;
     const pageIdx = state.currentPageIdx || 0;
@@ -2348,8 +3496,16 @@ function closeReader() {
     el.btnReaderTypeToggle.textContent = "⌨ Type";
   }
   state.currentDoc = null;
+  if (taskSourceFocus?.isConnected) taskSourceFocus.focus({ preventScroll: true });
+  taskSourceFocus = null;
+  applyPageTurnMode(localStorage.getItem("rmc_page_turn_mode") || "both", false);
   // Reading moved the bookmark: refresh the shelf once the position save has landed.
   setTimeout(renderContinueShelf, 400);
+  if (!updateHistory) return;
+  if (state.currentView === "tasks" && history.state?.fromTasks) {
+    history.back();
+    return;
+  }
   try {
     const url = new URL(window.location.href);
     url.searchParams.delete("read");
@@ -2369,7 +3525,14 @@ el.btnReaderClose.addEventListener("click", () => {
 
 async function loadCurrentPage() {
   if (!state.currentDoc) return;
+  if (state.isFullscreen) hideHud();
   resetZoom(false);
+  stopScrollReader();
+  el.readerView.classList.toggle("continuous-scroll", state.pageTurnMode === "scroll");
+  if (state.pageTurnMode === "scroll") {
+    startScrollReader();
+    return;
+  }
   if (el.readerContent) {
     el.readerContent.scrollTop = 0;
     el.readerContent.scrollLeft = 0;
@@ -2406,7 +3569,7 @@ async function loadCurrentPage() {
   el.btnPageNext.disabled = doc.rtl ? atStart : atEnd;
 
   if (state.isFullscreen) {
-    flashPageIndicator();
+    hideHud();
   }
 
   if (el.btnReaderOpenTab) {
@@ -2418,7 +3581,7 @@ async function loadCurrentPage() {
     if (url.searchParams.get("read") === state.currentDoc.id) {
       if (pageIdx > 0) url.searchParams.set("page", pageIdx);
       else url.searchParams.delete("page");
-      window.history.replaceState({ docId: state.currentDoc.id, pageIdx }, "", url.toString());
+      window.history.replaceState({ ...history.state, docId: state.currentDoc.id, pageIdx }, "", url.toString());
     }
   } catch (_) {}
 
@@ -2429,7 +3592,7 @@ async function loadCurrentPage() {
     if (el.readerPageSpinner) el.readerPageSpinner.style.display = "inline-flex";
     if (el.readerCanvasWrapper) el.readerCanvasWrapper.classList.add("is-page-loading");
     if (state.isFullscreen && el.readerNav) {
-      el.readerNav.classList.add("flash-visible");
+      el.readerNav.classList.remove("flash-visible");
     }
     if (!el.readerCanvasWrapper.querySelector("svg")) {
       el.readerCanvasWrapper.innerHTML = `
@@ -2688,23 +3851,31 @@ if (el.readerScrubber) {
   el.readerScrubber.addEventListener("blur", () => (el.readerScrubberBubble.hidden = true));
 }
 
-// Fit toggle
+function applyFitMode(mode) {
+  state.fitMode = mode;
+  el.readerView.classList.toggle("fit-page", mode === "fit-page");
+  el.readerView.classList.toggle("fit-width", mode === "fit-width");
+  el.btnFitToggle.textContent = mode === "fit-page" ? "Fit Width" : "Fit Page";
+}
+
 el.btnFitToggle.addEventListener("click", () => {
   resetZoom(false);
-  if (el.readerContent) {
-    el.readerContent.scrollTop = 0;
-    el.readerContent.scrollLeft = 0;
-  }
-  if (el.readerView.classList.contains("fit-page")) {
-    el.readerView.classList.remove("fit-page");
-    el.readerView.classList.add("fit-width");
-    el.btnFitToggle.textContent = "Fit Page";
-  } else {
-    el.readerView.classList.remove("fit-width");
-    el.readerView.classList.add("fit-page");
-    el.btnFitToggle.textContent = "Fit Width";
+  applyFitMode(state.fitMode === "fit-page" ? "fit-width" : "fit-page");
+  if (state.currentDoc) {
+    state.currentDoc.fit_mode = state.fitMode;
+    saveViewPrefs(state.currentDoc, { fit_mode: state.fitMode });
   }
 });
+
+for (const form of document.querySelectorAll(".file-reading-form")) {
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!state.currentDoc) return;
+    applyPageTurnMode(form.querySelector("select").value);
+    if (el.readerMoreMenuDesktop) el.readerMoreMenuDesktop.style.display = "none";
+    closeReaderOptionsTray();
+  });
+}
 
 // Document Dark Mode Toggle
 function updatePageDarkToggle() {
@@ -2714,6 +3885,10 @@ function updatePageDarkToggle() {
 
 el.btnPageDarkToggle.addEventListener("click", () => {
   state.pageDarkMode = !state.pageDarkMode;
+  if (state.currentDoc) {
+    state.currentDoc.page_dark_mode = state.pageDarkMode;
+    saveViewPrefs(state.currentDoc, { page_dark_mode: state.pageDarkMode });
+  }
   updatePageDarkToggle();
   loadCurrentPage();
 });
@@ -2751,7 +3926,7 @@ function toggleFullscreenMode(forceState = null) {
       }
     } catch (_) {}
 
-    flashPageIndicator();
+    hideHud();
   } else {
     el.readerView.classList.remove("is-fullscreen", "show-hud");
     if (el.readerNav) el.readerNav.classList.remove("flash-visible");
@@ -2780,6 +3955,13 @@ function toggleFullscreenMode(forceState = null) {
   }
 }
 
+function hideHud() {
+  el.readerView.classList.remove("show-hud");
+  el.readerNav?.classList.remove("flash-visible");
+  if (state.hudTimeout) clearTimeout(state.hudTimeout);
+  state.hudTimeout = null;
+}
+
 function showHud() {
   if (!state.isFullscreen) return;
   el.readerView.classList.add("show-hud");
@@ -2790,7 +3972,7 @@ function scheduleHudHide() {
   if (state.hudTimeout) clearTimeout(state.hudTimeout);
   state.hudTimeout = setTimeout(() => {
     if (state.isFullscreen && el.readerView) {
-      el.readerView.classList.remove("show-hud");
+      hideHud();
     }
   }, 3000);
 }
@@ -2798,8 +3980,7 @@ function scheduleHudHide() {
 function toggleHud() {
   if (!state.isFullscreen) return;
   if (el.readerView.classList.contains("show-hud")) {
-    el.readerView.classList.remove("show-hud");
-    if (state.hudTimeout) clearTimeout(state.hudTimeout);
+    hideHud();
   } else {
     showHud();
   }
@@ -2820,47 +4001,33 @@ if (el.trayReaderFullscreen) {
   });
 }
 
-if (el.readerView) {
-  el.readerView.addEventListener("mousemove", (e) => {
-    if (!state.isFullscreen) return;
-    if (e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
-    if (e.clientY < 60 || e.clientY > window.innerHeight - 60) {
-      showHud();
-    }
+// Only this explicit control can reveal fullscreen controls; page gestures cannot.
+const readerMenuTrigger = document.getElementById("reader-menu-trigger");
+if (readerMenuTrigger) {
+  let tap = null;
+  readerMenuTrigger.addEventListener("pointerdown", (e) => {
+    tap = e.isPrimary && e.button === 0 ? { x: e.clientX, y: e.clientY } : null;
+  });
+  readerMenuTrigger.addEventListener("pointermove", (e) => {
+    if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 8) tap = null;
+  });
+  readerMenuTrigger.addEventListener("pointercancel", () => { tap = null; });
+  readerMenuTrigger.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (e.detail === 0 || (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) <= 8)) showHud();
+    tap = null;
   });
 }
 
-if (el.zonePrev) {
-  el.zonePrev.addEventListener("click", (e) => {
+for (const [zone, direction] of [[el.zonePrev, -1], [el.zoneNext, 1], [el.zoneCenter, 0]]) {
+  if (!zone) continue;
+  zone.addEventListener("click", (e) => {
     e.stopPropagation();
     if (readerZoomState.hasMoved || readerZoomState.scale > 1.05) return;
-    const canTap = state.pageTurnMode === "tap" || state.pageTurnMode === "both";
-    if (canTap) {
-      stepScreen(-1);
-    } else {
-      toggleHud();
+    if (e.clientY < el.readerView.getBoundingClientRect().top + 60) return;
+    if (direction && (state.pageTurnMode === "tap" || state.pageTurnMode === "both")) {
+      stepScreen(direction);
     }
-  });
-}
-
-if (el.zoneNext) {
-  el.zoneNext.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (readerZoomState.hasMoved || readerZoomState.scale > 1.05) return;
-    const canTap = state.pageTurnMode === "tap" || state.pageTurnMode === "both";
-    if (canTap) {
-      stepScreen(1);
-    } else {
-      toggleHud();
-    }
-  });
-}
-
-if (el.zoneCenter) {
-  el.zoneCenter.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (readerZoomState.hasMoved || readerZoomState.scale > 1.05) return;
-    toggleHud();
   });
 }
 
@@ -2941,15 +4108,13 @@ function resetZoom(animate = true) {
   readerZoomState.translateY = 0;
   readerZoomState.isPinching = false;
   readerZoomState.isPanning = false;
-  readerZoomState.hasMoved = false;
-
   applyZoomTransform(animate);
 
   if (el.readerClickZones) {
     el.readerClickZones.style.pointerEvents = state.isFullscreen ? "auto" : "none";
   }
 
-  if (el.readerContent) {
+  if (el.readerContent && state.pageTurnMode !== "scroll") {
     el.readerContent.scrollTop = 0;
     el.readerContent.scrollLeft = 0;
   }
@@ -2990,6 +4155,7 @@ if (el.readerContent) {
   el.readerContent.addEventListener(
     "touchstart",
     (e) => {
+      if (state.pageTurnMode === "scroll") return;
       if (
         e.target.closest("button") ||
         e.target.closest("input") ||
@@ -3034,6 +4200,7 @@ if (el.readerContent) {
   el.readerContent.addEventListener(
     "touchmove",
     (e) => {
+      if (state.pageTurnMode === "scroll") return;
       if (readerZoomState.isPinching && e.touches.length === 2) {
         if (e.cancelable) e.preventDefault();
         readerZoomState.hasMoved = true;
@@ -3097,6 +4264,13 @@ if (el.readerContent) {
   );
 
   const handleTouchEnd = (e) => {
+    if (state.pageTurnMode === "scroll" || e.target.closest("button, input, textarea, #reader-nav")) return;
+    if (e.type === "touchcancel") {
+      readerZoomState.hasMoved = true;
+      readerZoomState.isPinching = false;
+      readerZoomState.isPanning = false;
+      return;
+    }
     if (readerZoomState.isPinching && e.touches.length < 2) {
       readerZoomState.isPinching = false;
       if (readerZoomState.scale < 1.05) {
@@ -3146,11 +4320,6 @@ if (el.readerContent) {
       }
     }
 
-    if (readerZoomState.hasMoved && e.touches.length === 0) {
-      setTimeout(() => {
-        readerZoomState.hasMoved = false;
-      }, 320);
-    }
   };
 
   el.readerContent.addEventListener("touchend", handleTouchEnd, { passive: true });
@@ -3440,7 +4609,7 @@ if (el.btnSearchClear) {
 
 // --- Keyboard Shortcuts ---
 window.addEventListener("keydown", (e) => {
-  if (e.key === "/" && document.activeElement !== el.searchInput && el.readerView.style.display !== "flex") {
+  if (e.key === "/" && !e.target.closest?.("input, textarea, select, [contenteditable]") && el.readerView.style.display !== "flex") {
     e.preventDefault();
     el.searchInput.focus();
     el.searchInput.select();
@@ -3454,6 +4623,9 @@ window.addEventListener("keydown", (e) => {
     }
   }
 
+  if (el.moveFolderModal?.open || el.newFolderModal?.open) {
+    return;
+  }
   if (el.authModal.style.display === "flex") {
     if (e.key === "Escape") closeAuthModal();
     return;
@@ -3470,6 +4642,20 @@ window.addEventListener("keydown", (e) => {
   if (highlightsModal?.style.display === "flex") {
     if (e.key === "Escape") highlightsModal.style.display = "none";
     return;
+  }
+
+  if (state.currentView === "library" && el.readerView.style.display !== "flex" && !e.target.closest?.("input, textarea, select, [contenteditable]")) {
+    if (e.key === "Escape" && (state.selectionMode || state.selectedDocIds.size > 0)) {
+      e.preventDefault();
+      exitSelectionMode(true);
+      return;
+    }
+    if ((e.key === "m" || e.key === "M") && state.selectedDocIds.size > 0) {
+      e.preventDefault();
+      const selected = getSelectedDocs();
+      if (selected.length > 0) openMoveFolderModal(selected);
+      return;
+    }
   }
 
   if ((e.key === "c" || e.key === "C") && e.target.tagName !== "INPUT" && e.target.tagName !== "TEXTAREA" && el.readerView.style.display !== "flex") {
@@ -3533,16 +4719,22 @@ function escapeHtml(text) {
 }
 
 // --- Tasks Controller ---
-function openTasksModal() {
-  if (el.tasksModal) el.tasksModal.style.display = "flex";
-  fetchTasks();
+function isPlainLinkClick(event) {
+  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
 }
 
-function closeTasksModal() {
-  if (el.tasksModal) el.tasksModal.style.display = "none";
+function followViewLink(event, view) {
+  if (!isPlainLinkClick(event)) return;
+  event.preventDefault();
+  navigateToView(view);
 }
 
-if (el.btnTasksToggle) el.btnTasksToggle.addEventListener("click", openTasksModal);
+function openTasksPage() {
+  navigateToView("tasks");
+}
+
+el.btnTasksToggle?.addEventListener("click", (event) => followViewLink(event, "tasks"));
+el.btnTasksBack?.addEventListener("click", (event) => followViewLink(event, "library"));
 
 // --- Highlights from every book ---
 let highlightBooks = null;
@@ -3601,233 +4793,405 @@ document.getElementById("highlights-filter")?.addEventListener("input", renderHi
 document.getElementById("btn-highlights-toggle")?.addEventListener("click", openHighlightsModal);
 document.getElementById("btn-highlights-close")?.addEventListener("click", () => {
   document.getElementById("highlights-modal").style.display = "none";
+  if (typeof updateMacSectionTabActive === "function") {
+    updateMacSectionTabActive(state.currentView);
+  }
 });
 document.getElementById("highlights-modal")?.addEventListener("click", (e) => {
-  if (e.target.id === "highlights-modal") e.target.style.display = "none";
+  if (e.target.id === "highlights-modal") {
+    e.target.style.display = "none";
+    if (typeof updateMacSectionTabActive === "function") {
+      updateMacSectionTabActive(state.currentView);
+    }
+  }
 });
-if (el.btnTasksClose) el.btnTasksClose.addEventListener("click", closeTasksModal);
-if (el.btnTasksDone) el.btnTasksDone.addEventListener("click", closeTasksModal);
+
+let tasksSnapshot = null;
+let tasksRequest = 0;
+let taskEngineEnabled = null;
+let loadingTaskEngine = false;
+let loadingNotebookSync = false;
+const engineToggle = document.getElementById("toggle-task-engine");
+const completeAllButton = document.getElementById("btn-tasks-complete-all");
+const externalSyncButton = document.getElementById("btn-tasks-sync-external");
+const busyTaskButtons = new Set();
+const busyTaskIds = new Set();
 
 el.taskFilterPills.forEach((pill) => {
   pill.addEventListener("click", () => {
-    el.taskFilterPills.forEach((p) => p.classList.remove("active"));
-    pill.classList.add("active");
-    state.currentTaskFilter = pill.getAttribute("data-task-filter") || "open";
-    fetchTasks();
+    state.currentTaskFilter = pill.dataset.taskFilter;
+    el.taskFilterPills.forEach((p) => {
+      p.classList.toggle("active", p === pill);
+      p.setAttribute("aria-pressed", String(p === pill));
+    });
+    if (tasksSnapshot) renderTasks(true);
+    else fetchTasks();
   });
 });
 
+function taskListMessage(message, retry = false, hint = "") {
+  el.tasksList.innerHTML = `<li class="tasks-empty"><p>${escapeHtml(message)}</p>
+    ${hint ? `<p>${escapeHtml(hint)}</p>` : ""}
+    ${retry ? '<button type="button" class="btn tasks-retry">Try again</button>' : ""}</li>`;
+  document.getElementById("tasks-list-status").textContent = message;
+}
+
 async function fetchTasks() {
+  const request = ++tasksRequest;
+  if (state.currentView === "tasks" && !tasksSnapshot) taskListMessage("Loading tasks…");
   try {
-    const url = new URL("/api/tasks", window.location.origin);
-    if (state.currentTaskFilter !== "all") {
-      url.searchParams.set("status", state.currentTaskFilter);
-    }
-    const res = await fetch(url);
-    if (!res.ok) return;
-    const tasks = await res.json();
-
-    let openCount = 0;
-    if (state.currentTaskFilter === "open") {
-      openCount = tasks.length;
-    } else {
-      const openRes = await fetch("/api/tasks?status=open");
-      if (openRes.ok) {
-        const openTasks = await openRes.json();
-        openCount = openTasks.length;
-      }
-    }
-
+    const res = await fetch("/api/tasks");
+    if (!res.ok) throw new Error(res.statusText);
+    const snapshot = await res.json();
+    if (request !== tasksRequest) return;
+    tasksSnapshot = snapshot;
+    const openTasks = snapshot.filter((t) => t.status === "open");
+    const openCount = openTasks.length;
     if (el.tasksBadge) {
       el.tasksBadge.textContent = openCount;
-      el.tasksBadge.style.display = openCount > 0 ? "inline-block" : "none";
+      el.tasksBadge.style.display = openCount ? "inline-block" : "none";
     }
-    if (el.tasksCountPill) {
-      el.tasksCountPill.textContent = `${openCount} Open`;
-    }
-    const btnAll = document.getElementById("btn-tasks-complete-all");
-    if (btnAll) btnAll.style.display = openCount > 0 ? "" : "none";
-
-    renderTasks(tasks);
+    if (el.tasksCountPill) el.tasksCountPill.textContent = `${openCount} open`;
+    if (completeAllButton) completeAllButton.hidden = openCount === 0;
+    const macCount = document.getElementById("mac-tab-tasks-count");
+    if (macCount) macCount.textContent = openCount ? String(openCount) : "";
+    renderMacTodayColumn(openTasks);
+    if (state.currentView === "tasks") renderTasks();
   } catch (err) {
-    console.error("Failed to fetch tasks", err);
+    if (request !== tasksRequest) return;
+    tasksSnapshot = null;
+    if (state.currentView === "tasks") taskListMessage("Couldn’t load tasks.", true);
+    if (completeAllButton) completeAllButton.hidden = true;
+    if (el.tasksCountPill) el.tasksCountPill.textContent = "";
   }
 }
 
-function renderTasks(tasks) {
-  if (!el.tasksList) return;
-  el.tasksList.innerHTML = "";
-
-  if (tasks.length === 0) {
-    el.tasksList.innerHTML = `
-      <div class="tasks-empty">
-        <p style="font-size: 1.1rem; margin-bottom: 0.4rem;">No tasks found</p>
-        <p style="font-size: 0.82rem; color: var(--text-muted);">
-          Mark items in your notebooks with <code style="color: var(--accent);">*</code> or checkboxes <code style="color: var(--accent);">[ ]</code> to consolidate them here.
-        </p>
-      </div>
-    `;
+function renderTasks(filterChanged = false) {
+  const filter = state.currentTaskFilter;
+  const tasks = tasksSnapshot.filter((t) => filter === "all" || t.status === filter);
+  if (!tasks.length) {
+    const message = { open: "No open tasks", completed: "No completed tasks", all: "No tasks yet" }[filter];
+    const hint = filter === "completed" ? "Tasks you complete appear here." : "Tasks from your notebooks and synced lists appear here.";
+    const hadFocus = el.tasksList.contains(document.activeElement);
+    taskListMessage(message, false, hint);
+    if (hadFocus) document.querySelector("[data-task-filter].active")?.focus();
     return;
   }
 
-  tasks.forEach((t) => {
-    const isDone = t.status === "completed";
-    const item = document.createElement("div");
-    item.className = `task-item ${isDone ? "task-completed" : ""}`;
+  const previousFocus = document.activeElement;
+  const previousRow = previousFocus?.closest("#tasks-list .task-item");
+  const previousIndex = previousRow ? Array.prototype.indexOf.call(el.tasksList.children, previousRow) : -1;
+  const focusClass = previousFocus?.classList.contains("task-checkbox") ? ".task-checkbox" :
+    previousFocus?.classList.contains("task-source-link") ? ".task-source-link" : ".task-actions-toggle";
 
-    const markerIcon = t.marker_type === "star" 
-      ? `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>` 
-      : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 11 12 14 22 4"></polyline><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>`;
-
-    item.innerHTML = `
-      <input type="checkbox" class="task-checkbox" ${isDone ? "checked" : ""} aria-label="Toggle task completion">
-      <div class="task-content">
-        <div class="task-text">${escapeHtml(t.clean_text || t.raw_text)}</div>
-        <div class="task-meta">
-          <span title="Detected via ${t.marker_type}">${markerIcon}</span>
-          <span>From:</span>
-          <span class="task-source-link" title="Open source page">${escapeHtml(t.doc_name || "Document")} (p. ${t.page_idx + 1})</span>
-        </div>
-      </div>
-      <button class="btn-task-delete" title="Delete task">✕</button>
-    `;
-
-    // Checkbox toggle
-    const chk = item.querySelector(".task-checkbox");
-    chk.addEventListener("change", async () => {
-      const newStatus = chk.checked ? "completed" : "open";
-      await fetch(`/api/tasks/${t.id}/status`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: newStatus }),
-      });
-      fetchTasks();
-    });
-
-    // Jump to source page in reader
-    const link = item.querySelector(".task-source-link");
-    link.addEventListener("click", () => {
-      closeTasksModal();
-      openReader(t.doc_id, t.page_idx);
-    });
-
-    // Delete
-    const btnDel = item.querySelector(".btn-task-delete");
-    btnDel.addEventListener("click", async () => {
-      await fetch(`/api/tasks/${t.id}`, { method: "DELETE" });
-      fetchTasks();
-    });
-
-    el.tasksList.appendChild(item);
+  // Keep a draft and caret intact if a background refresh arrives while typing.
+  if (!filterChanged && el.tasksList.querySelector(".task-edit-input")) return;
+  const openMenu = el.tasksList.querySelector("details[open]")?.closest(".task-item").dataset.taskId;
+  const rows = tasks.map((t) => {
+    const completed = t.status === "completed";
+    const text = escapeHtml(t.clean_text || t.raw_text || "");
+    const provider = t.external_provider;
+    const badge = provider ? `<span class="ts-provider-badge ${escapeHtml(provider)}">${escapeHtml(TS_PROVIDER_LABELS[provider] || provider)}${t.external_list_name ? " · " + escapeHtml(t.external_list_name) : ""}</span>` : "";
+    const source = t.doc_id ? `<button type="button" class="task-source-link" title="Open source page${t.marker_type ? " · " + escapeHtml(t.marker_type) : ""}">${escapeHtml(t.doc_name || "Document")} · p. ${Number(t.page_idx || 0) + 1}</button>` :
+      (badge ? "" : `<span class="task-origin">${t.sync_source === "external" ? "Synced list" : "Quick capture"}</span>`);
+    const canPush = !completed && !t.external_id && taskSyncState.config?.handwritten_routing?.enabled;
+    const disabled = !taskEngineEnabled || busyTaskIds.has(String(t.id)) ? "disabled" : "";
+    return `<li class="task-item${completed ? " task-completed" : ""}" data-task-id="${escapeHtml(t.id)}">
+      <label class="task-check-target"><input class="task-checkbox" type="checkbox" ${completed ? "checked" : ""} ${disabled} aria-label="${completed ? "Reopen" : "Complete"} ${text}"></label>
+      <div class="task-content"><div class="task-text">${text}</div><div class="task-meta">${source}${badge}</div></div>
+      <details class="task-actions" name="task-row-actions" ${openMenu === String(t.id) ? "open" : ""}><summary class="task-actions-toggle" aria-label="Actions for ${text}" title="Task actions"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg></summary>
+        <div class="task-actions-panel"><button type="button" class="btn-task-edit" ${disabled}>Edit task</button>
+          ${canPush ? `<button type="button" class="btn-task-push" ${disabled}>Send to external list</button>` : ""}
+          <button type="button" class="btn-task-delete" ${disabled}>Delete task</button></div></details></li>`;
   });
-}
-
-// Tasks notebook sync switch: off when another app (Un-remarkable for Mac) maintains the notebook.
-async function loadTasksNotebookSync() {
-  const toggle = document.getElementById("toggle-tasks-notebook-sync");
-  if (!toggle) return;
-  try {
-    const res = await fetch("/api/tasks/notebook-sync");
-    if (!res.ok) return;
-    const data = await res.json();
-    toggle.checked = !!data.enabled;
-    const syncBtn = document.getElementById("btn-sync-tasks-notebook");
-    if (syncBtn) syncBtn.style.display = data.enabled ? "" : "none";
-  } catch (e) {
-    console.error("Failed to load Tasks notebook sync setting", e);
+  el.tasksList.innerHTML = rows.join("");
+  document.getElementById("tasks-list-status").textContent = `${tasks.length} ${filter === "all" ? "" : filter + " "}task${tasks.length === 1 ? "" : "s"}`;
+  if (previousRow) {
+    const row = el.tasksList.querySelector(`[data-task-id="${CSS.escape(previousRow.dataset.taskId)}"]`) ||
+      el.tasksList.children[Math.min(previousIndex, tasks.length - 1)];
+    row.querySelector(focusClass)?.focus({ preventScroll: true });
   }
 }
 
-document.getElementById("toggle-tasks-notebook-sync")?.addEventListener("change", async (ev) => {
-  const enabled = ev.target.checked;
-  try {
-    const res = await fetch("/api/tasks/notebook-sync", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
-    });
-    if (!res.ok) throw new Error(res.statusText);
-    showToast(enabled ? "This server now maintains the Tasks notebook" : "Tasks notebook left to another app", "success");
-    loadTasksNotebookSync();
-  } catch (e) {
-    ev.target.checked = !enabled;
-    showToast(`Could not change setting: ${e.message}`, "error");
+async function taskRequest(url, method, body) {
+  const res = await fetch(url, {
+    method,
+    ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (res.status === 409 && url !== "/api/tasks/engine") taskEngineRequest("GET");
+    throw new Error(data.detail || res.statusText || `HTTP ${res.status}`);
   }
-});
+  return data;
+}
 
-loadTasksNotebookSync();
-
-document.getElementById("btn-tasks-complete-all")?.addEventListener("click", async () => {
-  const open = Number(el.tasksCountPill?.textContent.match(/\d+/)?.[0] || 0);
-  if (!confirm(`Mark all ${open} open tasks as completed?`)) return;
-  try {
-    const res = await fetch("/api/tasks/complete-all", { method: "POST" });
-    if (!res.ok) throw new Error(res.statusText);
-    const data = await res.json();
-    showToast(`${data.completed} tasks marked complete`, "success");
-    fetchTasks();
-  } catch (e) {
-    showToast(`Could not complete tasks: ${e.message}`, "error");
-  }
-});
-
-if (el.btnTasksScanAll) {
-  el.btnTasksScanAll.addEventListener("click", async () => {
-    el.btnTasksScanAll.disabled = true;
-    el.btnTasksScanAll.textContent = "Scanning...";
+function editTask(row, task) {
+  const text = row.querySelector(".task-text");
+  if (text.querySelector("input")) return;
+  const original = text.textContent;
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "task-edit-input";
+  input.setAttribute("aria-label", "Task text");
+  input.value = original;
+  text.replaceChildren(input);
+  input.focus();
+  input.select();
+  let saving = false;
+  const finish = (value, returnFocus) => {
+    saving = true;
+    text.textContent = value;
+    if (returnFocus && row.isConnected) row.querySelector("summary").focus();
+  };
+  const save = async (returnFocus) => {
+    if (saving) return;
+    const next = input.value.trim();
+    if (!next || next === original || !taskEngineEnabled) {
+      finish(original, returnFocus);
+      if (returnFocus && tasksSnapshot) renderTasks();
+      return;
+    }
+    saving = true;
+    input.readOnly = true;
     try {
-      const res = await fetch("/api/tasks/scan-all", { method: "POST" });
-      if (res.ok) {
-        const data = await res.json();
-        showToast(`Task scan complete! Found ${data.tasks_found} tasks.`, "success");
-        fetchTasks();
-      }
-    } catch (e) {
-      showToast(`Scan failed: ${e.message}`, "error");
-    } finally {
-      el.btnTasksScanAll.disabled = false;
-      el.btnTasksScanAll.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 21h5v-5"></path></svg><span>Scan Documents</span>`;
+      await taskRequest(`/api/tasks/${encodeURIComponent(task.id)}`, "PATCH", { text: next });
+      finish(next, returnFocus && document.activeElement === input);
+      await fetchTasks();
+    } catch (err) {
+      saving = false;
+      input.readOnly = false;
+      showToast(`Could not save task: ${err.message}`, "error");
+    }
+  };
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      save(true);
+    } else if (event.key === "Escape" && !saving) {
+      event.preventDefault();
+      finish(original, true);
+      if (tasksSnapshot) renderTasks();
     }
   });
+  input.addEventListener("blur", () => save(false));
 }
+
+el.tasksList?.addEventListener("click", async (event) => {
+  if (event.target.closest(".tasks-retry")) {
+    await fetchTasks();
+    return;
+  }
+  const row = event.target.closest(".task-item");
+  if (!row) return;
+  const task = tasksSnapshot?.find((t) => String(t.id) === row.dataset.taskId);
+  if (!task) return;
+  const button = event.target.closest("button");
+  if (!button) return;
+  if (button.classList.contains("task-source-link")) {
+    openReader(task.doc_id, task.page_idx);
+    return;
+  }
+  if (!taskEngineEnabled || busyTaskIds.has(row.dataset.taskId)) return;
+  row.querySelector("details").open = false;
+  row.querySelector("summary").focus();
+  if (button.classList.contains("btn-task-edit")) {
+    editTask(row, task);
+    return;
+  }
+  busyTaskIds.add(row.dataset.taskId);
+  row.querySelectorAll("button:not(.task-source-link),input").forEach((control) => { control.disabled = true; });
+  try {
+    const id = encodeURIComponent(task.id);
+    if (button.classList.contains("btn-task-push")) {
+      const data = await taskRequest(`/api/task-sync/push/${id}`, "POST");
+      showToast(data.pushed ? "Task sent to external list" : "No destination list configured", data.pushed ? "success" : "info");
+    } else if (button.classList.contains("btn-task-delete")) {
+      const data = await taskRequest(`/api/tasks/${id}`, "DELETE");
+      showToast(data.external_deleted ? "Task deleted everywhere" : "Task deleted", "info");
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    busyTaskIds.delete(row.dataset.taskId);
+    await fetchTasks();
+  }
+});
+
+el.tasksList?.addEventListener("change", async (event) => {
+  const check = event.target.closest(".task-checkbox");
+  if (!check || !taskEngineEnabled) return;
+  const id = check.closest(".task-item").dataset.taskId;
+  if (busyTaskIds.has(id)) return;
+  busyTaskIds.add(id);
+  // Keeping the checkbox focused lets the next task receive focus after a filtered row disappears.
+  check.setAttribute("aria-busy", "true");
+  try {
+    await taskRequest(`/api/tasks/${encodeURIComponent(id)}/status`, "POST", { status: check.checked ? "completed" : "open" });
+  } catch (err) {
+    check.checked = !check.checked;
+    showToast(`Could not update task: ${err.message}`, "error");
+  } finally {
+    busyTaskIds.delete(id);
+    await fetchTasks();
+  }
+});
+
+document.addEventListener("click", (event) => {
+  const open = el.tasksList?.querySelector("details[open]");
+  if (open && !open.contains(event.target)) open.open = false;
+});
+el.tasksList?.addEventListener("keydown", (event) => {
+  const menu = event.target.closest("details[open]");
+  if (event.key === "Escape" && menu) {
+    menu.open = false;
+    menu.querySelector("summary").focus();
+  }
+});
+
+function updateTaskControls() {
+  [el.taskQuickInput, el.btnTaskQuickAdd, completeAllButton, el.btnTasksScanAll, el.btnSyncTasksNotebook, externalSyncButton]
+    .filter(Boolean).forEach((control) => { control.disabled = !taskEngineEnabled || busyTaskButtons.has(control); });
+  const note = document.getElementById("task-engine-note");
+  if (note) {
+    note.hidden = taskEngineEnabled === true || (taskEngineEnabled === null && loadingTaskEngine);
+    note.textContent = taskEngineEnabled === null
+      ? "Task controls are unavailable. Reopen Tasks to retry."
+      : "The task engine is off. Turn it on in Task controls to make changes.";
+  }
+  for (const button of document.querySelectorAll(".mac-task-check")) {
+    button.disabled = !taskEngineEnabled || busyTaskIds.has(button.closest("[data-mac-task-id]").dataset.macTaskId);
+  }
+  for (const row of el.tasksList?.querySelectorAll(".task-item") || []) {
+    row.querySelectorAll(".task-checkbox,.task-actions-panel button").forEach((control) => {
+      control.disabled = !taskEngineEnabled || busyTaskIds.has(row.dataset.taskId);
+    });
+  }
+}
+
+async function taskEngineRequest(method, enabled) {
+  if (loadingTaskEngine) return;
+  loadingTaskEngine = true;
+  engineToggle.disabled = true;
+  try {
+    const data = await taskRequest("/api/tasks/engine", method, method === "PUT" ? { enabled } : undefined);
+    taskEngineEnabled = data.engine;
+  } catch (err) {
+    if (method === "GET") taskEngineEnabled = null;
+    showToast(`Task engine setting unavailable: ${err.message}`, "error");
+  } finally {
+    loadingTaskEngine = false;
+    engineToggle.checked = taskEngineEnabled === true;
+    engineToggle.disabled = taskEngineEnabled === null;
+    updateTaskControls();
+  }
+}
+
+engineToggle?.addEventListener("change", () => taskEngineRequest("PUT", engineToggle.checked));
+
+const notebookToggle = document.getElementById("toggle-tasks-notebook-sync");
+async function setNotebookSync(method, enabled) {
+  if (loadingNotebookSync) return;
+  loadingNotebookSync = true;
+  notebookToggle.disabled = true;
+  try {
+    const data = await taskRequest("/api/tasks/notebook-sync", method, method === "PUT" ? { enabled } : undefined);
+    notebookToggle.checked = data.enabled;
+    el.btnSyncTasksNotebook.hidden = !data.enabled;
+    if (method === "PUT") showToast(data.enabled ? "Tablet notebook enabled" : "Tablet notebook turned off", "success");
+  } catch (err) {
+    if (method === "PUT") notebookToggle.checked = !enabled;
+    showToast(`Tablet notebook setting unavailable: ${err.message}`, "error");
+  } finally {
+    loadingNotebookSync = false;
+    notebookToggle.disabled = false;
+  }
+}
+notebookToggle?.addEventListener("change", () => setNotebookSync("PUT", notebookToggle.checked));
+
+function loadTasksPage() {
+  const engineRequest = taskEngineRequest("GET");
+  updateTaskControls();
+  return Promise.all([engineRequest, setNotebookSync("GET"), fetchTasks()]);
+}
+
+async function runTaskButton(button, label, operation) {
+  if (button.disabled || !taskEngineEnabled) return;
+  const content = button.innerHTML;
+  busyTaskButtons.add(button);
+  button.disabled = true;
+  button.textContent = label;
+  try {
+    await operation();
+  } catch (err) {
+    showToast(err.message, "error");
+  } finally {
+    busyTaskButtons.delete(button);
+    button.innerHTML = content;
+    button.disabled = !taskEngineEnabled;
+  }
+}
+
+completeAllButton?.addEventListener("click", () => {
+  const open = tasksSnapshot?.filter((task) => task.status === "open").length || 0;
+  if (!open || !confirm(`Mark all ${open} open tasks as completed?`)) return;
+  runTaskButton(completeAllButton, "Completing…", async () => {
+    const data = await taskRequest("/api/tasks/complete-all", "POST");
+    showToast(`${data.completed} tasks marked complete`, "success");
+    await fetchTasks();
+  });
+});
+
+el.btnTasksScanAll?.addEventListener("click", () => {
+  runTaskButton(el.btnTasksScanAll, "Scanning…", async () => {
+    const data = await taskRequest("/api/tasks/scan-all", "POST");
+    showToast(`Scan complete. Found ${data.tasks_found} tasks.`, "success");
+    await fetchTasks();
+  });
+});
 
 // --- Settings View Controller ---
 function navigateToView(viewName, updateHistory = true) {
+  const changed = state.currentView !== viewName;
+  if (changed) ++readerRequest;
+  if (state.currentDoc && changed) closeReader(false);
+  if (viewName !== "library") exitSelectionMode(false);
+  state.currentView = viewName;
+  document.documentElement.dataset.view = viewName;
+  el.libraryView.style.display = viewName === "library" ? "" : "none";
+  el.tasksView.style.display = viewName === "tasks" ? "block" : "none";
+  el.settingsView.style.display = viewName === "settings" ? "block" : "none";
+  document.title = viewName === "tasks" ? "Tasks · Un-remarkable" : "Un-remarkable";
+  updateMacSectionTabActive(viewName);
+  if (viewName === "tasks") {
+    el.btnTasksToggle.setAttribute("aria-current", "page");
+    if (changed) loadTasksPage();
+  } else {
+    el.btnTasksToggle.removeAttribute("aria-current");
+  }
   if (viewName === "settings") {
-    state.currentView = "settings";
-    if (el.libraryView) el.libraryView.style.display = "none";
-    if (el.readerView) el.readerView.style.display = "none";
-    if (el.settingsView) el.settingsView.style.display = "block";
-
     loadVisionSettings();
+    loadTaskSyncSettings();
     loadDeliverySettings();
+    loadDemoModeStatus();
     updateSettingsSystemStats();
     applyAppTheme(state.themePreference);
-    applyPageTurnMode(state.pageTurnMode);
+    applyPageTurnMode(state.pageTurnMode, false);
+  } else if (viewName === "library" && changed) {
+    renderMacWorkspace();
+  }
 
-    if (updateHistory) {
-      try {
-        const url = new URL(window.location.href);
-        url.searchParams.set("view", "settings");
-        url.searchParams.delete("read");
-        url.searchParams.delete("page");
-        url.searchParams.delete("doc");
-        window.history.pushState({ view: "settings" }, "", url.toString());
-      } catch (_) {}
-    }
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  } else {
-    state.currentView = "library";
-    if (el.settingsView) el.settingsView.style.display = "none";
-    if (el.readerView && !state.currentDoc) el.readerView.style.display = "none";
-    if (el.libraryView) el.libraryView.style.display = "block";
-
-    if (updateHistory) {
-      try {
-        const url = new URL(window.location.href);
-        url.searchParams.delete("view");
-        window.history.pushState({ view: "library" }, "", url.pathname + (url.search ? url.search : ""));
-      } catch (_) {}
+  if (updateHistory) {
+    const url = new URL(location.href);
+    url.pathname = viewName === "tasks" ? "/tasks" : "/";
+    if (viewName === "settings") url.searchParams.set("view", "settings");
+    else url.searchParams.delete("view");
+    for (const key of ["read", "page", "doc"]) url.searchParams.delete(key);
+    if (url.href !== location.href) history.pushState({view: viewName}, "", url);
+    if (changed) {
+      window.scrollTo(0, 0);
+      if (viewName === "tasks") document.getElementById("tasks-page-title")?.focus({ preventScroll: true });
+      if (viewName === "library") el.brandHome.focus({ preventScroll: true });
     }
   }
 }
@@ -3985,7 +5349,10 @@ async function updateSettingsSystemStats() {
       const statusData = await statusRes.json();
       const sync = statusData.sync || {};
       if (el.settingsCloudStatusTitle && el.settingsCloudStatusDesc) {
-        if (!sync.is_authenticated) {
+        if (statusData.demo_mode || sync.demo_mode) {
+          el.settingsCloudStatusTitle.textContent = "Connection Status: Demo Mode (Paused)";
+          el.settingsCloudStatusDesc.textContent = "Cloud sync is paused while Demo Mode is active. Your real library and reMarkable credentials remain untouched.";
+        } else if (!sync.is_authenticated) {
           el.settingsCloudStatusTitle.textContent = "Connection Status: Not Linked";
           el.settingsCloudStatusDesc.textContent = "Your instance is not paired with a reMarkable cloud account. Pair using the link banner or auth code.";
         } else if (sync.status === "syncing") {
@@ -4298,6 +5665,7 @@ async function loadDeliverySettings() {
     if (el.deliveryWeatherLocation) el.deliveryWeatherLocation.value = settings.news_weather_location || settings.weather_location || "";
     if (el.deliveryIncludeWikipedia) el.deliveryIncludeWikipedia.checked = (settings.news_include_wikipedia ?? settings.include_wikipedia) !== false;
     if (el.deliveryNewspaperArticlesPerFeed) el.deliveryNewspaperArticlesPerFeed.value = String(settings.news_articles_per_feed || 2);
+    if (el.deliveryIncludeImages) el.deliveryIncludeImages.checked = settings.news_include_images !== false;
     if (el.deliveryNewspaperFullBody) el.deliveryNewspaperFullBody.checked = settings.news_full_body !== false;
     if (el.deliveryRssFeeds) {
       const feeds = settings.news_rss_feeds || settings.rss_feeds || [];
@@ -4355,6 +5723,7 @@ async function saveDeliverySettings() {
     news_weather_location: el.deliveryWeatherLocation ? el.deliveryWeatherLocation.value.trim() : "",
     news_include_wikipedia: el.deliveryIncludeWikipedia ? el.deliveryIncludeWikipedia.checked : true,
     news_articles_per_feed: parseInt(el.deliveryNewspaperArticlesPerFeed ? el.deliveryNewspaperArticlesPerFeed.value : "2", 10) || 2,
+    news_include_images: el.deliveryIncludeImages?.checked ?? true,
     news_full_body: el.deliveryNewspaperFullBody ? el.deliveryNewspaperFullBody.checked : true,
     news_rss_feeds: rawFeeds,
 
@@ -4451,7 +5820,10 @@ async function triggerPuzzlesDelivery() {
       throw new Error(err.detail || "Puzzles delivery failed");
     }
     const data = await res.json();
-    const count = data.delivered ? data.delivered.length : 0;
+    const deliveredList = Array.isArray(data.delivered_files)
+      ? data.delivered_files
+      : (Array.isArray(data.delivered) ? data.delivered : []);
+    const count = deliveredList.length;
     showToast(`Delivered ${count} puzzle(s) to "${data.folder || 'Puzzles'}"!`, "success");
     await loadDeliverySettings();
     await fetchDocuments();
@@ -4807,7 +6179,11 @@ async function performRssSearchOrDiscover() {
     if (el.btnRssSearch) el.btnRssSearch.disabled = true;
 
     try {
-      const res = await fetch(`/api/delivery/rss/discover?url=${encodeURIComponent(q)}`);
+      const res = await fetch("/api/delivery/rss/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: q }),
+      });
       if (!res.ok) throw new Error(`Discovery HTTP ${res.status}`);
       const data = await res.json();
       const discovered = data.discovered || [];
@@ -5030,23 +6406,31 @@ if (el.btnTypingSave) {
 }
 
 // New Notebook Modal
-function openNewNotebookModal() {
+async function openNewNotebookModal() {
   if (!el.newNotebookModal) return;
   if (el.newNotebookTitle) el.newNotebookTitle.value = "";
   if (el.newNotebookContent) el.newNotebookContent.value = "";
 
-  // Populate folder selector
+  // Populate folder selector from live /api/folders and preselect current folder
   if (el.newNotebookParent) {
     el.newNotebookParent.innerHTML = '<option value="">(Root Library)</option>';
-    const folders = (state.allDocuments || []).filter((d) => d.type === "CollectionType" && !d.deleted);
-    for (const f of folders) {
-      const opt = document.createElement("option");
-      opt.value = f.id;
-      opt.textContent = f.visible_name;
-      if (f.id === state.currentFolderId) {
-        opt.selected = true;
+    try {
+      const res = await fetch("/api/folders");
+      if (res.ok) {
+        const folders = await res.json();
+        for (const f of folders) {
+          const opt = document.createElement("option");
+          opt.value = f.id;
+          const prefix = f.depth > 0 ? "— ".repeat(f.depth) : "";
+          opt.textContent = `${prefix}${f.visible_name || f.name || "Untitled Folder"}`;
+          if (f.id === state.currentFolder) {
+            opt.selected = true;
+          }
+          el.newNotebookParent.appendChild(opt);
+        }
       }
-      el.newNotebookParent.appendChild(opt);
+    } catch (err) {
+      console.debug("Failed to load folders for New Note modal", err);
     }
   }
 
@@ -5125,70 +6509,29 @@ if (el.btnNewNotebookSubmit) {
   });
 }
 
-// Tasks Quick Add Form
-if (el.taskQuickAddForm) {
-  el.taskQuickAddForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    if (!el.taskQuickInput) return;
-    const text = el.taskQuickInput.value.trim();
-    if (!text) return;
+el.taskQuickAddForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = el.taskQuickInput.value.trim();
+  if (!text) return;
+  runTaskButton(el.btnTaskQuickAdd, "Adding…", async () => {
+    await taskRequest("/api/tasks/create-item", "POST", { text, notebook_title: "Tasks" });
+    if (text === el.taskQuickInput.value.trim()) el.taskQuickInput.value = "";
+    showToast("Task added", "success");
+    await fetchTasks();
+  });
+});
 
-    if (el.btnTaskQuickAdd) {
-      el.btnTaskQuickAdd.disabled = true;
-      el.btnTaskQuickAdd.textContent = "Adding...";
-    }
-
-    try {
-      const res = await fetch("/api/tasks/create-item", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, notebook_title: "Tasks" }),
-      });
-      if (res.ok) {
-        el.taskQuickInput.value = "";
-        showToast("Task added to Tasks notebook", "success");
-        await fetchTasks();
-      } else {
-        showToast("Failed to add task", "error");
-      }
-    } catch (err) {
-      showToast(`Error: ${err.message}`, "error");
-    } finally {
-      if (el.btnTaskQuickAdd) {
-        el.btnTaskQuickAdd.disabled = false;
-        el.btnTaskQuickAdd.textContent = "Add Task";
-      }
+el.btnSyncTasksNotebook?.addEventListener("click", () => {
+  runTaskButton(el.btnSyncTasksNotebook, "Updating…", async () => {
+    const data = await taskRequest("/api/tasks/export-to-notebook", "POST", { notebook_title: "Tasks" });
+    if (data.result.skipped) {
+      showToast("Tablet notebook sync is turned off", "info");
+    } else {
+      showToast(`Updated the Tasks notebook with ${data.result.task_count} tasks`, "success");
+      await fetchDocuments();
     }
   });
-}
-
-// Consolidate All Open Tasks to 'Tasks' Notebook
-if (el.btnSyncTasksNotebook) {
-  el.btnSyncTasksNotebook.addEventListener("click", async () => {
-    el.btnSyncTasksNotebook.disabled = true;
-    el.btnSyncTasksNotebook.textContent = "Consolidating...";
-
-    try {
-      const res = await fetch("/api/tasks/export-to-notebook", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ notebook_title: "Tasks" }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        showToast(`Successfully synced ${data.result.task_count} tasks to 'Tasks' notebook!`, "success");
-        fetchDocuments();
-      } else {
-        showToast("Failed to sync tasks to notebook", "error");
-      }
-    } catch (err) {
-      showToast(`Error: ${err.message}`, "error");
-    } finally {
-      el.btnSyncTasksNotebook.disabled = false;
-      el.btnSyncTasksNotebook.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg><span>Sync to 'Tasks' Notebook</span>`;
-    }
-  });
-}
+});
 
 // --- Quick Capture Controller ---
 function openQuickCapture(mode = "task") {
@@ -5274,9 +6617,6 @@ async function handleQuickCaptureSubmit() {
   }
 }
 
-if (el.btnQuickCapture) {
-  el.btnQuickCapture.addEventListener("click", () => openQuickCapture("task"));
-}
 if (el.btnModalQcClose) {
   el.btnModalQcClose.addEventListener("click", closeQuickCapture);
 }
@@ -5347,7 +6687,7 @@ if (el.menuQuickCapture) {
 if (el.menuNewFolder) {
   el.menuNewFolder.addEventListener("click", () => {
     if (el.newItemDropdown) el.newItemDropdown.style.display = "none";
-    if (el.btnNewFolder) el.btnNewFolder.click();
+    openNewFolderModal();
   });
 }
 
@@ -5486,8 +6826,8 @@ const APP_COMMANDS = [
     id: "new-folder",
     icon: ICONS.folder,
     title: "New Folder",
-    desc: "Create a new folder in current location",
-    action: () => { if (el.btnNewFolder) el.btnNewFolder.click(); },
+    desc: "Create a new folder or subfolder",
+    action: () => openNewFolderModal(),
   },
   {
     id: "bulk-import",
@@ -5501,7 +6841,7 @@ const APP_COMMANDS = [
     icon: ICONS.quickCapture,
     title: "Quick Capture",
     desc: "Instantly capture an action item or note",
-    action: () => { if (el.btnQuickCapture) el.btnQuickCapture.click(); },
+    action: () => openQuickCapture("task"),
   },
   {
     id: "sync-now",
@@ -5751,7 +7091,6 @@ function setupCopyBtn(btn, textSourceId) {
 }
 
 setupCopyBtn(el.btnCopyMcpConfig, "mcp-config-snippet");
-setupCopyBtn(el.btnCopyMcpLocal, "mcp-config-snippet");
 setupCopyBtn(el.btnCopyMcpSse, "mcp-config-sse-snippet");
 setupCopyBtn(el.btnCopyMcpSsh, "mcp-config-ssh-snippet");
 setupCopyBtn(el.btnCopyMcpProxy, "mcp-config-proxy-snippet");
@@ -5795,47 +7134,1377 @@ if (el.btnSettingsRescanLibrary) {
   });
 }
 
-// --- Initialization & Routing ---
-setViewMode(state.viewMode);
-fetchStatus();
-fetchTasks();
-fetchDocuments();
+// --- External Task Sync Controller (Google Tasks, Todoist, Notion) ---
+const taskSyncState = {
+  config: null,
+  activeProviderTab: "todoist",
+  listsCache: { todoist: null, google_tasks: null, notion: null },
+  listsLoading: { todoist: false, google_tasks: false, notion: false },
+  docs: [],
+  folders: [],
+};
 
-window.addEventListener("popstate", () => {
-  const urlParams = new URLSearchParams(window.location.search);
-  const view = urlParams.get("view");
-  const readDocId = urlParams.get("read") || urlParams.get("doc");
+const TS_PROVIDER_LABELS = {
+  todoist: "Todoist",
+  google_tasks: "Google Tasks",
+  notion: "Notion",
+};
 
-  if (view === "settings") {
-    navigateToView("settings", false);
-  } else if (readDocId) {
-    const pageParam = urlParams.get("page");
-    const pageIdx = pageParam !== null ? parseInt(pageParam, 10) : null;
-    openReader(readDocId, (pageIdx !== null && !isNaN(pageIdx)) ? pageIdx : null);
+const TS_DEFAULT_FOLDERS = {
+  todoist: "Todoist",
+  google_tasks: "Google Tasks",
+  notion: "Notion",
+};
+
+async function loadTaskSyncSettings() {
+  try {
+    const res = await fetch("/api/task-sync/config");
+    if (!res.ok) return;
+    const cfg = await res.json();
+    const routingChanged = Boolean(cfg.handwritten_routing?.enabled) !== Boolean(taskSyncState.config?.handwritten_routing?.enabled);
+    taskSyncState.config = cfg;
+    if (routingChanged && tasksSnapshot && state.currentView === "tasks") renderTasks();
+
+    // Default active tab to the first connected provider (Todoist first if connected)
+    const connectedOrder = ["todoist", "google_tasks", "notion"];
+    const firstConnected = connectedOrder.find((k) => cfg.providers?.[k]?.connected);
+    if (firstConnected && !cfg.providers?.[taskSyncState.activeProviderTab]?.connected) {
+      taskSyncState.activeProviderTab = firstConnected;
+    }
+
+    renderTaskSyncUI(cfg);
+    await loadTaskSyncLibraryOptions();
+
+    // Auto-load remote lists for the active connected provider (and default routing provider if different)
+    const toLoad = new Set();
+    if (cfg.providers?.[taskSyncState.activeProviderTab]?.connected) {
+      toLoad.add(taskSyncState.activeProviderTab);
+    }
+    const defProv = cfg.handwritten_routing?.default_target?.provider || firstConnected;
+    if (defProv && cfg.providers?.[defProv]?.connected) {
+      toLoad.add(defProv);
+    }
+    for (const prov of toLoad) {
+      await ensureProviderListsLoaded(prov, false);
+    }
+    renderProjectsTablePanel();
+    syncDefaultRoutingListOptions();
+  } catch (err) {
+    console.error("Failed loading task sync config", err);
+  }
+}
+
+async function ensureProviderListsLoaded(provider, force = false) {
+  if (!provider || !taskSyncState.config?.providers?.[provider]?.connected) return [];
+  if (!force && Array.isArray(taskSyncState.listsCache[provider])) {
+    return taskSyncState.listsCache[provider];
+  }
+  taskSyncState.listsLoading[provider] = true;
+  if (provider === taskSyncState.activeProviderTab) renderProjectsTablePanel();
+  try {
+    const res = await fetch(`/api/task-sync/providers/${encodeURIComponent(provider)}/lists`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    taskSyncState.listsCache[provider] = Array.isArray(data) ? data : [];
+    return taskSyncState.listsCache[provider];
+  } catch (err) {
+    console.warn(`Failed loading ${provider} lists:`, err);
+    if (force) showToast(`Could not load ${TS_PROVIDER_LABELS[provider]} lists: ${err.message}`, "error");
+    return taskSyncState.listsCache[provider] || [];
+  } finally {
+    taskSyncState.listsLoading[provider] = false;
+    if (provider === taskSyncState.activeProviderTab) renderProjectsTablePanel();
+    syncDefaultRoutingListOptions();
+  }
+}
+
+async function loadTaskSyncLibraryOptions() {
+  try {
+    const [docsRes, foldersRes] = await Promise.all([
+      fetch("/api/documents?file_type=notebook&all=true"),
+      fetch("/api/folders"),
+    ]);
+    if (docsRes.ok) {
+      const d = await docsRes.json();
+      taskSyncState.docs = Array.isArray(d) ? d : (d.documents || []);
+    }
+    if (foldersRes.ok) {
+      const f = await foldersRes.json();
+      taskSyncState.folders = Array.isArray(f) ? f : (f.folders || []);
+    }
+    populateOverrideTargetOptions();
+  } catch (err) {
+    console.debug("Could not load library options for routing overrides", err);
+  }
+}
+
+function populateOverrideTargetOptions() {
+  const typeSel = document.getElementById("ts-ov-target-type");
+  const docSel = document.getElementById("ts-ov-doc-select");
+  if (!typeSel || !docSel) return;
+  const kind = typeSel.value || "document";
+  const items = kind === "folder" ? taskSyncState.folders : taskSyncState.docs;
+  docSel.innerHTML = `<option value="">Select ${kind === "folder" ? "folder" : "notebook"}...</option>` +
+    items.map((item) => {
+      const label = kind === "folder" ? (item.path || item.visible_name) : item.visible_name;
+      return `<option value="${escapeHtml(item.id)}" data-name="${escapeHtml(label)}">${escapeHtml(label)}</option>`;
+    }).join("");
+}
+
+function renderTaskSyncUI(cfg) {
+  const elEnabled = document.getElementById("ts-enabled");
+  const elInterval = document.getElementById("ts-interval");
+  const elStatus = document.getElementById("ts-status-line");
+  if (elEnabled) elEnabled.checked = !!cfg.enabled;
+  if (elInterval) elInterval.value = String(cfg.sync_interval_minutes || 5);
+  if (elStatus) {
+    if (cfg.last_sync_at) {
+      const dt = new Date(cfg.last_sync_at * 1000).toLocaleString();
+      elStatus.textContent = cfg.last_error
+        ? `Last synced ${dt} (warning: ${cfg.last_error})`
+        : `Last synced ${dt}.`;
+      elStatus.style.color = cfg.last_error ? "var(--danger)" : "";
+    } else {
+      elStatus.textContent = "Not synced yet.";
+      elStatus.style.color = "";
+    }
+  }
+
+  // Providers
+  const p = cfg.providers || {};
+  const setBadge = (id, connected, label) => {
+    const b = document.getElementById(id);
+    if (!b) return;
+    b.textContent = connected ? (label || "Connected") : "Not connected";
+    b.classList.toggle("connected", !!connected);
+  };
+
+  const td = p.todoist || {};
+  const elTdEnabled = document.getElementById("ts-todoist-enabled");
+  const elTdToken = document.getElementById("ts-todoist-token");
+  if (elTdEnabled) elTdEnabled.checked = !!td.enabled;
+  if (elTdToken) {
+    elTdToken.value = "";
+    elTdToken.placeholder = td.api_token_set ? `Saved (${td.api_token_masked}) — enter new to replace` : "Paste Todoist API token...";
+  }
+  setBadge("ts-todoist-badge", td.connected, td.enabled ? "Connected" : "Token saved");
+
+  const nt = p.notion || {};
+  const elNtEnabled = document.getElementById("ts-notion-enabled");
+  const elNtToken = document.getElementById("ts-notion-token");
+  if (elNtEnabled) elNtEnabled.checked = !!nt.enabled;
+  if (elNtToken) {
+    elNtToken.value = "";
+    elNtToken.placeholder = nt.api_token_set ? `Saved (${nt.api_token_masked}) — enter new to replace` : "ntn_... or secret_...";
+  }
+  setBadge("ts-notion-badge", nt.connected, nt.enabled ? "Connected" : "Token saved");
+
+  const gg = p.google_tasks || {};
+  const elGgEnabled = document.getElementById("ts-google-enabled");
+  const elGgClientId = document.getElementById("ts-google-client-id");
+  const elGgSecret = document.getElementById("ts-google-client-secret");
+  const elGgRedirect = document.getElementById("ts-google-redirect-uri");
+  if (elGgEnabled) elGgEnabled.checked = !!gg.enabled;
+  if (elGgClientId) elGgClientId.value = gg.client_id || "";
+  if (elGgSecret) {
+    elGgSecret.value = "";
+    elGgSecret.placeholder = gg.client_secret_set ? `Saved (${gg.client_secret_masked}) — enter new to replace` : "GOCSPX-...";
+  }
+  if (elGgRedirect) {
+    elGgRedirect.value = gg.redirect_uri || `${window.location.origin}/api/task-sync/google/callback`;
+  }
+  setBadge("ts-google-badge", gg.connected, gg.enabled ? "Connected" : "Authorized");
+
+  // Consolidated task list routing
+  const r = cfg.handwritten_routing || {};
+  const elREnabled = document.getElementById("ts-routing-enabled");
+  const elRCap = document.getElementById("ts-routing-push-captured");
+  const elRTyped = document.getElementById("ts-routing-push-typed");
+  const elDefProv = document.getElementById("ts-default-provider");
+  const elRoutingBody = document.getElementById("ts-routing-body");
+  if (elREnabled) elREnabled.checked = !!r.enabled;
+  if (elRCap) elRCap.checked = r.push_captured !== false;
+  if (elRTyped) elRTyped.checked = r.push_typed !== false;
+  if (elRoutingBody) elRoutingBody.classList.toggle("ts-routing-dimmed", !r.enabled);
+
+  const firstConnected = ["todoist", "google_tasks", "notion"].find((k) => p[k]?.connected) || "todoist";
+  if (elDefProv) elDefProv.value = r.default_target?.provider || firstConnected;
+
+  renderProviderTabs();
+  renderProjectsTablePanel();
+  syncDefaultRoutingListOptions();
+  renderRoutingOverridesContainer();
+}
+
+function renderProviderTabs() {
+  const cfg = taskSyncState.config;
+  if (!cfg) return;
+  const lists = cfg.synced_lists || [];
+  document.querySelectorAll("#ts-projects-tabs .ts-provider-tab").forEach((btn) => {
+    const prov = btn.dataset.provider;
+    const isConnected = !!cfg.providers?.[prov]?.connected;
+    const activeCount = lists.filter((sl) => sl.provider === prov && sl.enabled).length;
+    btn.classList.toggle("active", prov === taskSyncState.activeProviderTab);
+    const dot = document.getElementById(`ts-tab-dot-${prov}`);
+    if (dot) dot.classList.toggle("connected", isConnected);
+    const cnt = document.getElementById(`ts-tab-count-${prov}`);
+    if (cnt) cnt.textContent = activeCount > 0 ? `(${activeCount})` : "";
+  });
+}
+
+function renderProjectsTablePanel() {
+  const cfg = taskSyncState.config;
+  const wrap = document.getElementById("ts-projects-table-wrap");
+  if (!cfg || !wrap) return;
+
+  const prov = taskSyncState.activeProviderTab || "todoist";
+  const provLabel = TS_PROVIDER_LABELS[prov] || prov;
+  const provCfg = cfg.providers?.[prov] || {};
+
+  // Update single folder toggle for active provider
+  const elUseFolder = document.getElementById("ts-provider-use-folder");
+  const elUseFolderLabel = document.getElementById("ts-provider-use-folder-label");
+  const elFolderName = document.getElementById("ts-provider-folder-name");
+  if (elUseFolderLabel) elUseFolderLabel.textContent = `Keep all ${provLabel} notebooks in one folder`;
+  if (elUseFolder) elUseFolder.checked = !!provCfg.use_folder;
+  if (elFolderName) {
+    elFolderName.value = provCfg.folder_name || TS_DEFAULT_FOLDERS[prov] || provLabel;
+    elFolderName.placeholder = TS_DEFAULT_FOLDERS[prov] || provLabel;
+    elFolderName.style.display = provCfg.use_folder ? "" : "none";
+  }
+
+  renderProviderTabs();
+
+  if (!provCfg.connected) {
+    wrap.innerHTML = `<p class="form-hint" style="margin: 0.75rem 0;">Connect ${escapeHtml(provLabel)} above to view and select projects/lists.</p>`;
+    return;
+  }
+
+  if (taskSyncState.listsLoading[prov] && !Array.isArray(taskSyncState.listsCache[prov])) {
+    wrap.innerHTML = `<p class="form-hint" style="margin: 0.75rem 0;">Loading ${escapeHtml(provLabel)} projects...</p>`;
+    return;
+  }
+
+  const remoteLists = taskSyncState.listsCache[prov] || [];
+  const configuredMap = new Map();
+  (cfg.synced_lists || []).forEach((sl) => {
+    if (sl.provider === prov) configuredMap.set(sl.external_list_id, sl);
+  });
+
+  // Merge remote lists with any previously configured list that might not be in remoteLists
+  const rows = remoteLists.map((rl) => ({
+    id: rl.id,
+    name: rl.name,
+    is_inbox: !!rl.metadata?.is_inbox,
+    configured: configuredMap.get(rl.id) || null,
+  }));
+  configuredMap.forEach((sl, lid) => {
+    if (!rows.some((r) => r.id === lid)) {
+      rows.push({ id: lid, name: sl.external_list_name || lid, is_inbox: false, configured: sl });
+    }
+  });
+
+  if (!rows.length) {
+    wrap.innerHTML = `<p class="form-hint" style="margin: 0.75rem 0;">No projects or lists found in ${escapeHtml(provLabel)}. Click <strong>Refresh Lists</strong> to try again.</p>`;
+    return;
+  }
+
+  wrap.innerHTML = `
+    <table class="ts-projects-table">
+      <thead>
+        <tr>
+          <th>${prov === "todoist" ? "Todoist Project" : (prov === "notion" ? "Notion Database" : "Google Task List")}</th>
+          <th>Sync to Tablet</th>
+          <th>Notebook Name</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map((row) => {
+          const sl = row.configured;
+          const mode = (sl && sl.enabled) ? (sl.target_mode || "consolidated") : "off";
+          const nbTitle = sl?.notebook_title || row.name;
+          const isDedicated = mode === "dedicated";
+          const isActive = mode !== "off";
+          return `
+            <tr class="${isActive ? "ts-row-active" : ""}" data-list-id="${escapeHtml(row.id)}" data-list-name="${escapeHtml(row.name)}">
+              <td>
+                <div class="ts-project-name-cell">
+                  <span>${escapeHtml(row.name)}</span>
+                  ${row.is_inbox ? `<span class="ts-status-pill">Inbox</span>` : ""}
+                </div>
+              </td>
+              <td>
+                <select class="modal-input ts-row-select">
+                  <option value="off" ${mode === "off" ? "selected" : ""}>Off</option>
+                  <option value="dedicated" ${mode === "dedicated" ? "selected" : ""}>Create notebook</option>
+                  <option value="consolidated" ${mode === "consolidated" ? "selected" : ""}>Add to Tasks</option>
+                </select>
+              </td>
+              <td>
+                ${isDedicated
+                  ? `<input type="text" class="modal-input ts-row-title-input" value="${escapeHtml(nbTitle)}" placeholder="${escapeHtml(row.name)}">`
+                  : `<span class="form-hint">${mode === "consolidated" ? 'Merged into "Tasks"' : "—"}</span>`
+                }
+              </td>
+            </tr>
+          `;
+        }).join("")}
+      </tbody>
+    </table>
+  `;
+
+  wrap.querySelectorAll("tbody tr").forEach((tr) => {
+    const listId = tr.dataset.listId;
+    const listName = tr.dataset.listName;
+    const sel = tr.querySelector(".ts-row-select");
+    sel?.addEventListener("change", (ev) => {
+      const val = ev.target.value;
+      cfg.synced_lists = cfg.synced_lists || [];
+      const existingIdx = cfg.synced_lists.findIndex((x) => x.provider === prov && x.external_list_id === listId);
+      if (val === "off") {
+        if (existingIdx >= 0) cfg.synced_lists.splice(existingIdx, 1);
+      } else {
+        if (existingIdx >= 0) {
+          cfg.synced_lists[existingIdx].enabled = true;
+          cfg.synced_lists[existingIdx].target_mode = val;
+          if (!cfg.synced_lists[existingIdx].notebook_title) {
+            cfg.synced_lists[existingIdx].notebook_title = listName;
+          }
+        } else {
+          cfg.synced_lists.push({
+            provider: prov,
+            external_list_id: listId,
+            external_list_name: listName,
+            enabled: true,
+            target_mode: val,
+            notebook_title: listName,
+            folder_name: "",
+            notebook_doc_id: "",
+            options: {},
+          });
+        }
+      }
+      renderProjectsTablePanel();
+    });
+
+    const titleInput = tr.querySelector(".ts-row-title-input");
+    titleInput?.addEventListener("input", (ev) => {
+      const entry = (cfg.synced_lists || []).find((x) => x.provider === prov && x.external_list_id === listId);
+      if (entry) entry.notebook_title = ev.target.value;
+    });
+  });
+}
+
+function syncDefaultRoutingListOptions() {
+  const cfg = taskSyncState.config;
+  const provSel = document.getElementById("ts-default-provider");
+  const listSel = document.getElementById("ts-default-list");
+  if (!cfg || !provSel || !listSel) return;
+
+  const prov = provSel.value || "todoist";
+  const savedTarget = cfg.handwritten_routing?.default_target;
+  const currentVal = (savedTarget && savedTarget.provider === prov) ? savedTarget.external_list_id : listSel.value;
+  const cached = taskSyncState.listsCache[prov];
+
+  if (Array.isArray(cached) && cached.length > 0) {
+    listSel.innerHTML = cached.map((item) =>
+      `<option value="${escapeHtml(item.id)}" data-name="${escapeHtml(item.name)}">${escapeHtml(item.name)}${item.metadata?.is_inbox ? " (Inbox)" : ""}</option>`
+    ).join("");
+    if (currentVal && cached.some((x) => x.id === currentVal)) {
+      listSel.value = currentVal;
+    } else {
+      const inbox = cached.find((x) => x.metadata?.is_inbox || x.name.toLowerCase() === "inbox");
+      if (inbox) listSel.value = inbox.id;
+    }
+  } else if (savedTarget && savedTarget.provider === prov && savedTarget.external_list_id) {
+    listSel.innerHTML = `<option value="${escapeHtml(savedTarget.external_list_id)}" data-name="${escapeHtml(savedTarget.external_list_name || savedTarget.external_list_id)}">${escapeHtml(savedTarget.external_list_name || savedTarget.external_list_id)}</option>`;
+    listSel.value = savedTarget.external_list_id;
+  } else if (!cfg.providers?.[prov]?.connected) {
+    listSel.innerHTML = `<option value="">Connect ${escapeHtml(TS_PROVIDER_LABELS[prov] || prov)} first...</option>`;
   } else {
-    if (state.currentView === "settings") {
-      navigateToView("library", false);
+    listSel.innerHTML = `<option value="">Click ↻ to load lists...</option>`;
+  }
+}
+
+function renderRoutingOverridesContainer() {
+  const box = document.getElementById("ts-overrides-container");
+  if (!box || !taskSyncState.config) return;
+  const overrides = taskSyncState.config.handwritten_routing?.overrides || [];
+  if (!overrides.length) {
+    box.innerHTML = `<p class="form-hint">No per-notebook or folder overrides configured.</p>`;
+    return;
+  }
+  box.innerHTML = overrides.map((ov, idx) => `
+    <div class="ts-item-row" data-ov-idx="${idx}">
+      <div class="ts-item-main">
+        <span class="ts-status-pill">${ov.target_type === "folder" ? "Folder" : "Notebook"}</span>
+        <strong>${escapeHtml(ov.doc_name || ov.doc_id)}</strong>
+        <span style="color: var(--text-muted);">→</span>
+        <span class="ts-provider-badge ${escapeHtml(ov.provider)}">${escapeHtml(TS_PROVIDER_LABELS[ov.provider] || ov.provider)}</span>
+        <span>${escapeHtml(ov.external_list_name || ov.external_list_id)}</span>
+      </div>
+      <button type="button" class="btn btn-sm ts-ov-remove" title="Remove rule">✕</button>
+    </div>
+  `).join("");
+
+  box.querySelectorAll(".ts-ov-remove").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      const idx = Number(ev.target.closest(".ts-item-row").dataset.ovIdx);
+      taskSyncState.config.handwritten_routing.overrides.splice(idx, 1);
+      renderRoutingOverridesContainer();
+    });
+  });
+}
+
+async function fetchRemoteListsForSelect(provider, selectEl, preserveVal = "") {
+  if (!provider || !selectEl) return;
+  const data = await ensureProviderListsLoaded(provider, true);
+  if (!data.length) {
+    selectEl.innerHTML = `<option value="">No lists found</option>`;
+    return;
+  }
+  selectEl.innerHTML = data.map((item) =>
+    `<option value="${escapeHtml(item.id)}" data-name="${escapeHtml(item.name)}">${escapeHtml(item.name)}</option>`
+  ).join("");
+  if (preserveVal && data.some((x) => x.id === preserveVal)) {
+    selectEl.value = preserveVal;
+  }
+}
+
+async function saveTaskSyncProvider(provider, payload, successMsg) {
+  try {
+    const res = await fetch(`/api/task-sync/providers/${encodeURIComponent(provider)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    taskSyncState.config = data;
+    taskSyncState.listsCache[provider] = null;
+    if (data.providers?.[provider]?.connected) {
+      taskSyncState.activeProviderTab = provider;
     }
-    if (state.currentDoc) {
-      closeReader();
+    renderTaskSyncUI(data);
+    showToast(successMsg || "Provider settings saved", "success");
+    if (data.providers?.[provider]?.connected) {
+      await ensureProviderListsLoaded(provider, true);
     }
+  } catch (err) {
+    showToast(`Failed saving ${provider}: ${err.message}`, "error");
+  }
+}
+
+async function testTaskSyncProvider(provider) {
+  try {
+    const res = await fetch(`/api/task-sync/providers/${encodeURIComponent(provider)}/test`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    showToast(`${TS_PROVIDER_LABELS[provider] || provider} connected (${data.list_count ?? 0} list(s) accessible)`, "success");
+  } catch (err) {
+    showToast(`${TS_PROVIDER_LABELS[provider] || provider} test failed: ${err.message}`, "error");
+  }
+}
+
+async function saveTaskSyncConfig(andSync = false, btnEl = null) {
+  if (!taskSyncState.config) return false;
+  const defProv = document.getElementById("ts-default-provider")?.value || "";
+  const defListSel = document.getElementById("ts-default-list");
+  const defListId = defListSel?.value || "";
+  const defListName = defListSel?.selectedOptions?.[0]?.dataset?.name || defListSel?.selectedOptions?.[0]?.textContent || defListId;
+
+  const p = taskSyncState.config.providers || {};
+  const providerFolders = {};
+  for (const k of ["todoist", "google_tasks", "notion"]) {
+    if (p[k]) {
+      providerFolders[k] = {
+        use_folder: !!p[k].use_folder,
+        folder_name: (p[k].folder_name || TS_DEFAULT_FOLDERS[k]).trim(),
+      };
+    }
+  }
+
+  const payload = {
+    enabled: !!document.getElementById("ts-enabled")?.checked,
+    sync_interval_minutes: Number(document.getElementById("ts-interval")?.value || 5),
+    synced_lists: taskSyncState.config.synced_lists || [],
+    provider_folders: providerFolders,
+    handwritten_routing: {
+      enabled: !!document.getElementById("ts-routing-enabled")?.checked,
+      push_captured: !!document.getElementById("ts-routing-push-captured")?.checked,
+      push_typed: !!document.getElementById("ts-routing-push-typed")?.checked,
+      default_target: (defProv && defListId)
+        ? { provider: defProv, external_list_id: defListId, external_list_name: defListName, options: {} }
+        : null,
+      overrides: taskSyncState.config.handwritten_routing?.overrides || [],
+    },
+  };
+  try {
+    const res = await fetch("/api/task-sync/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    taskSyncState.config = data;
+    renderTaskSyncUI(data);
+    if (andSync) {
+      await triggerExternalTaskSync(btnEl);
+    } else {
+      showToast("Task sync settings saved!", "success");
+    }
+    return true;
+  } catch (err) {
+    showToast(`Failed saving task sync settings: ${err.message}`, "error");
+    return false;
+  }
+}
+
+async function triggerExternalTaskSync(btnEl) {
+  if (btnEl === externalSyncButton) busyTaskButtons.add(btnEl);
+  const orig = btnEl ? btnEl.innerHTML : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Syncing...";
+  }
+  try {
+    const res = await fetch("/api/task-sync/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force_notebooks: false }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    const added = (data.pulled || []).reduce((acc, r) => acc + (r.added || 0), 0);
+    const pushed = data.pushed || 0;
+    const nbCount = (data.notebooks?.updated_notebooks || []).length;
+    const msg = `Task sync complete: ${pushed} pushed, ${added} new imported, ${nbCount} notebook(s) updated.`;
+    showToast(data.errors?.length ? `${msg} (${data.errors.length} warning(s))` : msg, data.errors?.length ? "info" : "success");
+    await fetchTasks();
+    if (state.currentView === "settings") await loadTaskSyncSettings();
+  } catch (err) {
+    showToast(`External task sync failed: ${err.message}`, "error");
+  } finally {
+    if (btnEl) {
+      busyTaskButtons.delete(btnEl);
+      btnEl.disabled = btnEl === externalSyncButton && !taskEngineEnabled;
+      btnEl.innerHTML = orig;
+    }
+  }
+}
+
+// Wire provider credential buttons
+document.getElementById("btn-ts-todoist-save")?.addEventListener("click", () => {
+  saveTaskSyncProvider("todoist", {
+    enabled: document.getElementById("ts-todoist-enabled")?.checked,
+    api_token: document.getElementById("ts-todoist-token")?.value || "",
+  }, "Todoist settings saved");
+});
+document.getElementById("btn-ts-todoist-test")?.addEventListener("click", () => testTaskSyncProvider("todoist"));
+document.getElementById("btn-ts-todoist-clear")?.addEventListener("click", () => {
+  if (!confirm("Disconnect Todoist and remove stored API token?")) return;
+  saveTaskSyncProvider("todoist", { clear_credentials: true }, "Todoist disconnected");
+});
+
+document.getElementById("btn-ts-notion-save")?.addEventListener("click", () => {
+  saveTaskSyncProvider("notion", {
+    enabled: document.getElementById("ts-notion-enabled")?.checked,
+    api_token: document.getElementById("ts-notion-token")?.value || "",
+  }, "Notion settings saved");
+});
+document.getElementById("btn-ts-notion-test")?.addEventListener("click", () => testTaskSyncProvider("notion"));
+document.getElementById("btn-ts-notion-clear")?.addEventListener("click", () => {
+  if (!confirm("Disconnect Notion and remove stored token?")) return;
+  saveTaskSyncProvider("notion", { clear_credentials: true }, "Notion disconnected");
+});
+
+document.getElementById("btn-ts-google-save")?.addEventListener("click", () => {
+  saveTaskSyncProvider("google_tasks", {
+    enabled: document.getElementById("ts-google-enabled")?.checked,
+    client_id: document.getElementById("ts-google-client-id")?.value || "",
+    client_secret: document.getElementById("ts-google-client-secret")?.value || "",
+    redirect_uri: document.getElementById("ts-google-redirect-uri")?.value || "",
+  }, "Google OAuth credentials saved");
+});
+document.getElementById("btn-ts-google-connect")?.addEventListener("click", async () => {
+  try {
+    await fetch("/api/task-sync/providers/google_tasks", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: document.getElementById("ts-google-client-id")?.value || "",
+        client_secret: document.getElementById("ts-google-client-secret")?.value || "",
+        redirect_uri: document.getElementById("ts-google-redirect-uri")?.value || "",
+      }),
+    });
+    const redirectUri = document.getElementById("ts-google-redirect-uri")?.value || "";
+    const res = await fetch("/api/task-sync/google/auth-url", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_uri: redirectUri }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    window.location.href = data.auth_url;
+  } catch (err) {
+    showToast(`Google OAuth error: ${err.message}`, "error");
+  }
+});
+document.getElementById("btn-ts-google-exchange")?.addEventListener("click", async () => {
+  const code = document.getElementById("ts-google-manual-code")?.value || "";
+  const redirectUri = document.getElementById("ts-google-redirect-uri")?.value || "";
+  if (!code.trim()) return showToast("Paste the authorization code or callback URL first", "error");
+  try {
+    const res = await fetch("/api/task-sync/google/exchange-code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    taskSyncState.config = data;
+    taskSyncState.activeProviderTab = "google_tasks";
+    renderTaskSyncUI(data);
+    document.getElementById("ts-google-manual-code").value = "";
+    showToast("Google Tasks connected!", "success");
+    await ensureProviderListsLoaded("google_tasks", true);
+  } catch (err) {
+    showToast(`Code exchange failed: ${err.message}`, "error");
+  }
+});
+document.getElementById("btn-ts-google-test")?.addEventListener("click", () => testTaskSyncProvider("google_tasks"));
+document.getElementById("btn-ts-google-clear")?.addEventListener("click", () => {
+  if (!confirm("Disconnect Google Tasks?")) return;
+  saveTaskSyncProvider("google_tasks", { clear_credentials: true }, "Google Tasks disconnected");
+});
+
+// Project table provider tabs + single folder toggle + refresh
+document.querySelectorAll("#ts-projects-tabs .ts-provider-tab").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const prov = btn.dataset.provider;
+    if (!prov) return;
+    taskSyncState.activeProviderTab = prov;
+    renderProjectsTablePanel();
+    await ensureProviderListsLoaded(prov, false);
+  });
+});
+
+document.getElementById("ts-provider-use-folder")?.addEventListener("change", (ev) => {
+  const prov = taskSyncState.activeProviderTab;
+  if (!taskSyncState.config?.providers?.[prov]) return;
+  taskSyncState.config.providers[prov].use_folder = ev.target.checked;
+  const folderInput = document.getElementById("ts-provider-folder-name");
+  if (folderInput) folderInput.style.display = ev.target.checked ? "" : "none";
+});
+
+document.getElementById("ts-provider-folder-name")?.addEventListener("input", (ev) => {
+  const prov = taskSyncState.activeProviderTab;
+  if (!taskSyncState.config?.providers?.[prov]) return;
+  taskSyncState.config.providers[prov].folder_name = ev.target.value;
+});
+
+document.getElementById("btn-ts-refresh-projects")?.addEventListener("click", () => {
+  ensureProviderListsLoaded(taskSyncState.activeProviderTab, true);
+});
+
+// Consolidated task list sync toggle & target selectors
+document.getElementById("ts-routing-enabled")?.addEventListener("change", async (ev) => {
+  const enabled = ev.target.checked;
+  document.getElementById("ts-routing-body")?.classList.toggle("ts-routing-dimmed", !enabled);
+  if (enabled) {
+    const prov = document.getElementById("ts-default-provider")?.value || "todoist";
+    await ensureProviderListsLoaded(prov, false);
+    syncDefaultRoutingListOptions();
   }
 });
 
-// Check initial URL parameters for deep linking
-try {
-  const urlParams = new URLSearchParams(window.location.search);
-  const view = urlParams.get("view");
-  if (view === "settings") {
-    navigateToView("settings", false);
+document.getElementById("ts-default-provider")?.addEventListener("change", async (ev) => {
+  const prov = ev.target.value;
+  syncDefaultRoutingListOptions();
+  await ensureProviderListsLoaded(prov, false);
+  syncDefaultRoutingListOptions();
+});
+
+document.getElementById("btn-ts-default-load")?.addEventListener("click", async () => {
+  const prov = document.getElementById("ts-default-provider")?.value;
+  if (!prov) return;
+  await ensureProviderListsLoaded(prov, true);
+  syncDefaultRoutingListOptions();
+});
+
+// Advanced overrides
+document.getElementById("ts-ov-target-type")?.addEventListener("change", populateOverrideTargetOptions);
+document.getElementById("btn-ts-ov-load")?.addEventListener("click", () => {
+  const provider = document.getElementById("ts-ov-provider")?.value;
+  fetchRemoteListsForSelect(provider, document.getElementById("ts-ov-list"));
+});
+document.getElementById("btn-ts-add-override")?.addEventListener("click", () => {
+  if (!taskSyncState.config) return;
+  const targetType = document.getElementById("ts-ov-target-type")?.value || "document";
+  const docSel = document.getElementById("ts-ov-doc-select");
+  const docId = docSel?.value || "";
+  const docName = docSel?.selectedOptions?.[0]?.dataset?.name || docSel?.selectedOptions?.[0]?.textContent || docId;
+  const provider = document.getElementById("ts-ov-provider")?.value;
+  const listSel = document.getElementById("ts-ov-list");
+  const listId = listSel?.value || "";
+  const listName = listSel?.selectedOptions?.[0]?.dataset?.name || listSel?.selectedOptions?.[0]?.textContent || listId;
+  if (!docId || !provider || !listId) return showToast("Select a notebook/folder and a destination list first", "error");
+
+  taskSyncState.config.handwritten_routing = taskSyncState.config.handwritten_routing || { enabled: false, overrides: [] };
+  taskSyncState.config.handwritten_routing.overrides = (taskSyncState.config.handwritten_routing.overrides || []).filter(
+    (o) => !(o.target_type === targetType && o.doc_id === docId)
+  );
+  taskSyncState.config.handwritten_routing.overrides.push({
+    target_type: targetType,
+    doc_id: docId,
+    doc_name: docName,
+    provider,
+    external_list_id: listId,
+    external_list_name: listName,
+    options: {},
+  });
+  renderRoutingOverridesContainer();
+});
+
+// Save & Sync buttons
+document.getElementById("btn-ts-save")?.addEventListener("click", () => saveTaskSyncConfig(false));
+document.getElementById("btn-ts-save-and-sync")?.addEventListener("click", (ev) => saveTaskSyncConfig(true, ev.currentTarget));
+document.getElementById("btn-ts-sync-now")?.addEventListener("click", (ev) => triggerExternalTaskSync(ev.currentTarget));
+document.getElementById("btn-tasks-sync-external")?.addEventListener("click", (ev) => triggerExternalTaskSync(ev.currentTarget));
+document.getElementById("btn-tasks-open-sync-settings")?.addEventListener("click", () => {
+  navigateToView("settings");
+  setTimeout(() => document.getElementById("settings-task-sync")?.scrollIntoView({ behavior: "smooth" }), 80);
+});
+
+// Load initial task sync config quietly so Tasks modal knows routing state
+loadTaskSyncSettings();
+
+// --- Experimental Mac App UI ("Column Rules" — Un-remarkable for Mac v0.36) ---
+const macUiState = {
+  enabled: localStorage.getItem("rmc_mac_ui") === "1",
+  showToday: localStorage.getItem("rmc_mac_show_today") !== "0",
+  showTablet: localStorage.getItem("rmc_mac_show_tablet") !== "0",
+  lastContinueBooks: [],
+  lastStatus: null,
+  clockTimer: null,
+};
+
+function isMacUiEnabled() {
+  return macUiState.enabled;
+}
+
+function updateMacColumnCollapseClasses() {
+  const ws = document.getElementById("mac-workspace");
+  const colToday = document.getElementById("mac-col-today");
+  const colTablet = document.getElementById("mac-col-tablet");
+  if (!ws) return;
+  ws.classList.toggle("today-collapsed", !macUiState.showToday);
+  ws.classList.toggle("tablet-collapsed", !macUiState.showTablet);
+  if (colToday) colToday.classList.toggle("is-collapsed", !macUiState.showToday);
+  if (colTablet) colTablet.classList.toggle("is-collapsed", !macUiState.showTablet);
+}
+
+function updateMacSectionTabActive(activeTab) {
+  document.querySelectorAll("#mac-section-tabs .mac-section-tab").forEach((btn) => {
+    const active = btn.dataset.macTab === activeTab;
+    btn.classList.toggle("active", active);
+    if (active) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  });
+}
+
+function applyMacUiMode(enabled, persist = true) {
+  macUiState.enabled = !!enabled;
+  if (persist) {
+    try { localStorage.setItem("rmc_mac_ui", enabled ? "1" : "0"); } catch (_) {}
+  }
+  if (enabled) {
+    document.documentElement.setAttribute("data-ui", "mac");
+    if (el.searchInput) el.searchInput.placeholder = "search everything, handwriting too";
   } else {
-    const readDocId = urlParams.get("read") || urlParams.get("doc");
-    if (readDocId) {
-      const pageParam = urlParams.get("page");
-      const pageIdx = pageParam !== null ? parseInt(pageParam, 10) : null;
-      openReader(readDocId, (pageIdx !== null && !isNaN(pageIdx)) ? pageIdx : null);
+    document.documentElement.removeAttribute("data-ui");
+    if (el.searchInput) el.searchInput.placeholder = "Search library... (Cmd+K)";
+  }
+  applyAccentColor(state.accentPreset, state.customAccentHex, false);
+  const toggle = document.getElementById("toggle-experimental-mac-ui");
+  if (toggle) toggle.checked = !!enabled;
+  updateMacColumnCollapseClasses();
+
+  if (enabled) {
+    renderMacWorkspace();
+    if (!macUiState.clockTimer) {
+      macUiState.clockTimer = setInterval(() => {
+        if (macUiState.enabled) {
+          renderMacTodayBand();
+          renderMacTabletBand();
+        }
+      }, 60000);
+    }
+  } else if (macUiState.clockTimer) {
+    clearInterval(macUiState.clockTimer);
+    macUiState.clockTimer = null;
+  }
+}
+
+function _formatMacTime() {
+  const now = new Date();
+  return now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function _formatMacDate() {
+  return new Date().toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }).toLowerCase();
+}
+
+function _formatRelativeAge(tsSeconds) {
+  if (!tsSeconds) return "never";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - tsSeconds));
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return `${Math.floor(diff / 86400)}d ago`;
+}
+
+async function renderMacPickUpBand() {
+  const band = document.getElementById("mac-pickup-band");
+  if (!band) return;
+  if (!isMacUiEnabled()) {
+    band.hidden = true;
+    return;
+  }
+  const onHome = state.currentFolder === "" && (!state.currentFilter || state.currentFilter === "all") && !el.searchInput?.value.trim();
+  if (!onHome) {
+    band.hidden = true;
+    return;
+  }
+  let books = macUiState.lastContinueBooks;
+  try {
+    const res = await fetch("/api/documents/continue-reading?limit=4");
+    if (res.ok) {
+      books = (await res.json()).documents || [];
+      macUiState.lastContinueBooks = books;
+    }
+  } catch (_) {}
+
+  const top = books[0];
+  if (!top) {
+    band.hidden = true;
+    return;
+  }
+
+  const isNotebook = top.file_type === "notebook";
+  const total = Math.max(top.page_count || 1, 1);
+  const page = Math.min((top.last_opened_page || 0) + 1, total);
+  const pct = Math.round((page / total) * 100);
+  const isDark = state.appTheme === "dark";
+  const thumbUrl = `/api/documents/${encodeURIComponent(top.id)}/thumbnail?h=${encodeURIComponent(top.doc_hash || "")}&dark=${isDark}&v=5`;
+  const heading = isNotebook ? "continue writing" : "continue reading";
+  const detail = isNotebook ? `${total} pages` : `page ${page} of ${total} · ${pct}%`;
+
+  band.hidden = false;
+  band.innerHTML = `
+    <div class="mac-pickup-heading">${heading}</div>
+    <div class="mac-pickup-body">
+      <div class="mac-pickup-cover" data-open-doc="${escapeHtml(top.id)}">
+        <img src="${thumbUrl}" alt="">
+      </div>
+      <div class="mac-pickup-info">
+        <h2 class="mac-pickup-title" data-open-doc="${escapeHtml(top.id)}">${escapeHtml(top.visible_name)}</h2>
+        <div class="mac-pickup-meta">${escapeHtml(detail)}</div>
+        ${isNotebook ? "" : `<div class="mac-progress-line"><span style="width:${Math.max(2, pct)}%"></span></div>`}
+        <button type="button" class="mac-pickup-cta" data-open-doc="${escapeHtml(top.id)}">continue</button>
+      </div>
+    </div>
+  `;
+  band.querySelectorAll("[data-open-doc]").forEach((node) => {
+    node.addEventListener("click", () => openReader(top.id));
+  });
+}
+
+function renderMacTodayBand(openCount = null, recentCount = null) {
+  const elBand = document.getElementById("mac-today-band");
+  if (!elBand) return;
+  const openTasks = openCount !== null ? openCount : Number(document.getElementById("mac-tab-tasks-count")?.textContent || 0);
+  const recent = recentCount !== null ? recentCount : Math.min((state.allDocs || []).filter((d) => d.type !== "CollectionType").length, 8);
+  elBand.innerHTML = `
+    <div class="mac-band-clock">${escapeHtml(_formatMacTime())}</div>
+    <div class="mac-band-facts">
+      <div class="mac-band-fact">${escapeHtml(_formatMacDate())}</div>
+      <div class="mac-band-fact"><strong>${openTasks}</strong> open task${openTasks === 1 ? "" : "s"}</div>
+      <div class="mac-band-fact"><strong>${recent}</strong> recent item${recent === 1 ? "" : "s"}</div>
+    </div>
+  `;
+}
+
+async function renderMacTodayColumn(openTasks) {
+  if (!isMacUiEnabled()) return;
+  if (taskEngineEnabled === null) taskEngineRequest("GET");
+  const tasksBox = document.getElementById("mac-today-tasks");
+  const tasksHeading = document.getElementById("mac-today-tasks-heading");
+  const changedBox = document.getElementById("mac-today-changed");
+
+  if (!openTasks) {
+    openTasks = [];
+    try {
+      const res = await fetch("/api/tasks?status=open");
+      if (res.ok) openTasks = await res.json();
+    } catch (_) {}
+  }
+
+  if (tasksHeading) tasksHeading.textContent = `open tasks · ${openTasks.length}`;
+  if (tasksBox) {
+    if (!openTasks.length) {
+      tasksBox.innerHTML = `<div class="mac-ruled-empty">all clear</div>`;
+    } else {
+      tasksBox.innerHTML = openTasks.slice(0, 8).map((t) => `
+        <div class="mac-ruled-row" data-mac-task-id="${escapeHtml(t.id)}" data-mac-task-doc="${escapeHtml(t.doc_id || "")}" data-mac-task-page="${Number(t.page_idx || 0)}">
+          <button type="button" class="mac-task-check" title="Mark complete" aria-label="Complete ${escapeHtml(t.clean_text || t.raw_text)}" ${!taskEngineEnabled || busyTaskIds.has(String(t.id)) ? "disabled" : ""}></button>
+          <span class="mac-ruled-row-title">${escapeHtml(t.clean_text || t.raw_text)}</span>
+        </div>
+      `).join("");
+      tasksBox.querySelectorAll(".mac-ruled-row").forEach((row) => {
+        const tid = row.dataset.macTaskId;
+        row.querySelector(".mac-task-check")?.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          if (!taskEngineEnabled || busyTaskIds.has(tid)) return;
+          const button = ev.currentTarget;
+          busyTaskIds.add(tid);
+          button.disabled = true;
+          try {
+            await taskRequest(`/api/tasks/${encodeURIComponent(tid)}/status`, "POST", { status: "completed" });
+          } catch (err) {
+            showToast(`Could not update task: ${err.message}`, "error");
+          } finally {
+            busyTaskIds.delete(tid);
+            button.disabled = !taskEngineEnabled;
+            await fetchTasks();
+          }
+        });
+        row.addEventListener("click", () => {
+          const did = row.dataset.macTaskDoc;
+          if (did) openReader(did, Number(row.dataset.macTaskPage || 0));
+          else openTasksPage();
+        });
+      });
     }
   }
-} catch (e) {
-  console.error("Deep-link read error", e);
+
+  // Recently modified items
+  const allDocs = (state.allDocs && state.allDocs.length ? state.allDocs : state.currentRenderedDocs || [])
+    .filter((d) => d.type !== "CollectionType" && !d.deleted)
+    .slice()
+    .sort((a, b) => String(b.last_modified || "").localeCompare(String(a.last_modified || "")));
+
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  const changedToday = allDocs.filter((d) => Number(d.last_modified || 0) >= todayStart.getTime());
+  const recentList = (changedToday.length ? changedToday : allDocs).slice(0, 8);
+
+  renderMacTodayBand(openTasks.length, changedToday.length || recentList.length);
+
+  if (changedBox) {
+    if (!recentList.length) {
+      changedBox.innerHTML = `<div class="mac-ruled-empty">nothing yet</div>`;
+    } else {
+      changedBox.innerHTML = recentList.map((d) => `
+        <button type="button" class="mac-ruled-row" data-mac-open-doc="${escapeHtml(d.id)}">
+          <span class="mac-ruled-row-title">${escapeHtml(d.visible_name)}</span>
+          <span class="mac-ruled-row-count">${escapeHtml((d.file_type || "note").toLowerCase())}</span>
+        </button>
+      `).join("");
+      changedBox.querySelectorAll("[data-mac-open-doc]").forEach((btn) => {
+        btn.addEventListener("click", () => openReader(btn.dataset.macOpenDoc));
+      });
+    }
+  }
 }
+
+async function renderMacTabletBand() {
+  const band = document.getElementById("mac-tablet-band");
+  if (!band) return;
+  let syncInfo = macUiState.lastStatus;
+  try {
+    const res = await fetch("/api/status");
+    if (res.ok) {
+      const data = await res.json();
+      syncInfo = data.sync || data;
+      macUiState.lastStatus = syncInfo;
+    }
+  } catch (_) {}
+
+  const docs = state.allDocs && state.allDocs.length ? state.allDocs : (state.currentRenderedDocs || []);
+  const folderCount = docs.filter((d) => d.type === "CollectionType").length;
+  const itemCount = docs.filter((d) => d.type !== "CollectionType").length;
+  const syncState = syncInfo?.demo_mode
+    ? "demo mode · sample data"
+    : syncInfo?.is_authenticated
+      ? (syncInfo?.status === "syncing" ? "syncing..." : `synced · ${_formatRelativeAge(syncInfo?.last_sync_time)}`)
+      : "not connected";
+
+  band.innerHTML = `
+    <div class="mac-band-facts">
+      <div class="mac-band-fact"><strong>${escapeHtml(syncState)}</strong></div>
+      <div class="mac-band-fact">${itemCount} items · ${folderCount} folders</div>
+      <div class="mac-band-fact">${escapeHtml(_formatMacTime())} · ${escapeHtml(_formatMacDate())}</div>
+    </div>
+    <button type="button" class="mac-band-link" id="mac-tablet-sync-now">sync now</button>
+  `;
+  document.getElementById("mac-tablet-sync-now")?.addEventListener("click", async () => {
+    try {
+      await fetch("/api/sync/trigger", { method: "POST" });
+      showToast("Cloud sync triggered", "info");
+      setTimeout(() => renderMacTabletBand(), 1200);
+    } catch (_) {}
+  });
+}
+
+async function renderMacTabletColumn() {
+  if (!isMacUiEnabled()) return;
+  await renderMacTabletBand();
+
+  const foldersBox = document.getElementById("mac-tablet-folders");
+  const kindsBox = document.getElementById("mac-tablet-kinds");
+  const moreBox = document.getElementById("mac-tablet-more");
+
+  let allDocs = state.allDocs || [];
+  if (!allDocs.length) {
+    try {
+      const res = await fetch("/api/documents");
+      if (res.ok) {
+        allDocs = await res.json();
+        state.allDocs = allDocs;
+      }
+    } catch (_) {}
+  }
+
+  const rootFolders = allDocs
+    .filter((d) => d.type === "CollectionType" && !d.deleted && (d.parent_id || "") === "")
+    .sort((a, b) => (a.visible_name || "").localeCompare(b.visible_name || ""));
+
+  if (foldersBox) {
+    if (!rootFolders.length) {
+      foldersBox.innerHTML = `<div class="mac-ruled-empty">no folders</div>`;
+    } else {
+      foldersBox.innerHTML = rootFolders.slice(0, 10).map((f) => `
+        <button type="button" class="mac-ruled-row" data-mac-folder-id="${escapeHtml(f.id)}">
+          <span class="mac-ruled-row-title">${escapeHtml(f.visible_name)}</span>
+          <span class="mac-ruled-row-count">→</span>
+        </button>
+      `).join("");
+      foldersBox.querySelectorAll("[data-mac-folder-id]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.currentFolder = btn.dataset.macFolderId;
+          if (typeof updateBreadcrumbs === "function") updateBreadcrumbs();
+          fetchDocuments();
+        });
+      });
+    }
+  }
+
+  const nonFolders = allDocs.filter((d) => d.type !== "CollectionType" && !d.deleted);
+  const countType = (ft) => nonFolders.filter((d) => d.file_type === ft).length;
+  const kinds = [
+    { key: "notebook", label: "notebooks", count: countType("notebook") },
+    { key: "pdf", label: "pdfs", count: countType("pdf") },
+    { key: "epub", label: "epubs", count: countType("epub") },
+  ];
+
+  if (kindsBox) {
+    kindsBox.innerHTML = kinds.map((k) => `
+      <button type="button" class="mac-ruled-row" data-mac-kind="${k.key}">
+        <span class="mac-ruled-row-title">${k.label}</span>
+        <span class="mac-ruled-row-count">${k.count}</span>
+      </button>
+    `).join("");
+    kindsBox.querySelectorAll("[data-mac-kind]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.currentFolder = "";
+        state.currentFilter = btn.dataset.macKind;
+        document.querySelectorAll(".filter-tab").forEach((t) => {
+          t.classList.toggle("active", t.dataset.type === state.currentFilter);
+        });
+        fetchDocuments();
+      });
+    });
+  }
+
+  if (moreBox) {
+    moreBox.innerHTML = `
+      <button type="button" class="mac-ruled-row" data-mac-more="all"><span class="mac-ruled-row-title">all library</span><span class="mac-ruled-row-count">${nonFolders.length}</span></button>
+      <button type="button" class="mac-ruled-row" data-mac-more="tasks"><span class="mac-ruled-row-title">tasks</span><span class="mac-ruled-row-count">→</span></button>
+      <button type="button" class="mac-ruled-row" data-mac-more="highlights"><span class="mac-ruled-row-title">highlights</span><span class="mac-ruled-row-count">→</span></button>
+      <button type="button" class="mac-ruled-row" data-mac-more="settings"><span class="mac-ruled-row-title">settings</span><span class="mac-ruled-row-count">→</span></button>
+    `;
+    moreBox.querySelectorAll("[data-mac-more]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const action = btn.dataset.macMore;
+        if (action === "all") {
+          state.currentFolder = "";
+          state.currentFilter = "";
+          document.querySelectorAll(".filter-tab").forEach((t) => t.classList.toggle("active", t.dataset.type === ""));
+          fetchDocuments();
+        } else if (action === "tasks") {
+          openTasksPage();
+        } else if (action === "highlights") {
+          openHighlightsModal();
+        } else if (action === "settings") {
+          navigateToView("settings");
+        }
+      });
+    });
+  }
+}
+
+function renderMacWorkspace() {
+  if (!isMacUiEnabled()) return;
+  const cnt = document.getElementById("mac-library-count");
+  if (cnt) {
+    const n = (state.currentRenderedDocs || []).length;
+    cnt.textContent = `${n}`;
+  }
+  renderMacPickUpBand();
+  renderMacTodayColumn();
+  renderMacTabletColumn();
+}
+
+// Wire Accent Colour Picker swatches & custom colour input
+document.querySelectorAll("#accent-swatch-grid button[data-accent-preset]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const preset = btn.getAttribute("data-accent-preset") || "default";
+    applyAccentColor(preset, state.customAccentHex, true);
+  });
+});
+
+const accentCustomInputEl = document.getElementById("accent-custom-input");
+if (accentCustomInputEl) {
+  const onCustomPick = (ev) => {
+    applyAccentColor("custom", ev.target.value, true);
+  };
+  accentCustomInputEl.addEventListener("input", onCustomPick);
+  accentCustomInputEl.addEventListener("change", onCustomPick);
+}
+
+// Wire Experimental UI toggle + collapsible rails + top section tabs
+document.getElementById("toggle-experimental-mac-ui")?.addEventListener("change", (ev) => {
+  applyMacUiMode(ev.target.checked, true);
+  showToast(ev.target.checked ? "Experimental UI enabled" : "Switched back to standard UI", "success");
+});
+
+document.querySelectorAll("[data-mac-collapse]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const which = btn.dataset.macCollapse;
+    if (which === "today") {
+      macUiState.showToday = false;
+      localStorage.setItem("rmc_mac_show_today", "0");
+    } else if (which === "tablet") {
+      macUiState.showTablet = false;
+      localStorage.setItem("rmc_mac_show_tablet", "0");
+    }
+    updateMacColumnCollapseClasses();
+  });
+});
+
+document.querySelectorAll("[data-mac-expand]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const which = btn.dataset.macExpand;
+    if (which === "today") {
+      macUiState.showToday = true;
+      localStorage.setItem("rmc_mac_show_today", "1");
+    } else if (which === "tablet") {
+      macUiState.showTablet = true;
+      localStorage.setItem("rmc_mac_show_tablet", "1");
+    }
+    updateMacColumnCollapseClasses();
+  });
+});
+
+document.getElementById("mac-today-tasks-all")?.addEventListener("click", openTasksPage);
+document.getElementById("mac-tablet-folders-all")?.addEventListener("click", () => {
+  state.currentFolder = "";
+  state.currentFilter = "folder";
+  document.querySelectorAll(".filter-tab").forEach((t) => t.classList.toggle("active", t.dataset.type === "folder"));
+  fetchDocuments();
+});
+
+document.querySelectorAll("#mac-section-tabs .mac-section-tab").forEach((btn) => {
+  btn.addEventListener("click", (event) => {
+    const tab = btn.dataset.macTab;
+    if (btn.matches("a")) {
+      if (!isPlainLinkClick(event)) return;
+      event.preventDefault();
+    }
+    if (tab === "highlights") {
+      openHighlightsModal();
+      updateMacSectionTabActive(tab);
+    } else {
+      document.getElementById("highlights-modal").style.display = "none";
+      navigateToView(tab);
+    }
+  });
+});
+
+// Initialize Mac UI state on startup
+applyMacUiMode(macUiState.enabled, false);
+
+// --- Demo Mode (Reversible Sample Data) ---
+let demoModeBusy = false;
+
+function updateDemoModeUi(enabled, stats = null) {
+  const pill = document.getElementById("demo-mode-header-pill");
+  const toggle = document.getElementById("toggle-demo-mode");
+  const toggleLabel = document.getElementById("toggle-demo-mode-label");
+  const badge = document.getElementById("demo-mode-active-badge");
+  const actions = document.getElementById("demo-mode-actions");
+  const card = document.getElementById("demo-mode-card");
+  const summary = document.getElementById("demo-mode-summary");
+
+  if (pill) pill.style.display = enabled ? "inline-flex" : "none";
+  if (toggle && !demoModeBusy) toggle.checked = Boolean(enabled);
+  if (toggleLabel) toggleLabel.textContent = enabled ? "Enabled" : "Enable";
+  if (badge) badge.style.display = enabled ? "inline-flex" : "none";
+  if (actions) actions.style.display = enabled ? "flex" : "none";
+  if (card) card.classList.toggle("demo-mode-card-active", Boolean(enabled));
+
+  if (summary) {
+    if (enabled && stats && typeof stats.documents === "number") {
+      summary.textContent =
+        `Showing ${stats.documents} sample items across ${stats.folders} folders (${stats.notebooks} notebooks, ${stats.pdfs} PDFs, ${stats.epubs} EPUBs, ${stats.tasks} tasks). ` +
+        `Real data, credentials, and cloud sync remain paused — turn this off anytime to restore your library.`;
+    } else if (enabled) {
+      summary.textContent =
+        "Showing isolated sample data for demos. Your real library, credentials, cloud sync, and external task providers are paused and untouched.";
+    } else {
+      summary.textContent =
+        "Switches to an isolated sample workspace with books, sketches, annotated PDFs, highlights, and tasks. Your real library, credentials, cloud sync, and external task providers are paused and never modified.";
+    }
+  }
+}
+
+async function loadDemoModeStatus() {
+  try {
+    const res = await fetch("/api/demo");
+    if (!res.ok) return;
+    const data = await res.json();
+    updateDemoModeUi(Boolean(data.enabled), data.stats || null);
+  } catch (e) {
+    console.debug("Failed to load demo mode status", e);
+  }
+}
+
+async function setDemoMode(enabled, reset = false) {
+  if (demoModeBusy) return;
+  demoModeBusy = true;
+
+  const toggle = document.getElementById("toggle-demo-mode");
+  const btnReset = document.getElementById("btn-demo-reset");
+  const btnExit = document.getElementById("btn-demo-exit");
+  if (toggle) toggle.disabled = true;
+  if (btnReset) btnReset.disabled = true;
+  if (btnExit) btnExit.disabled = true;
+
+  try {
+    const res = await fetch("/api/demo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: Boolean(enabled), reset: Boolean(reset) }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+
+    // Reset local in-memory views so no real/demo items mix across modes
+    state.currentFolder = "";
+    state.folderPath = [{ id: "", name: "Home" }];
+    state.allDocs = [];
+    state.currentRenderedDocs = [];
+    highlightBooks = null;
+    if (state.currentDoc && typeof closeReader === "function") {
+      closeReader();
+    }
+    if (typeof renderBreadcrumbs === "function") renderBreadcrumbs();
+
+    demoModeBusy = false;
+    updateDemoModeUi(Boolean(data.enabled), data.stats || null);
+
+    await Promise.all([
+      fetchStatus(),
+      fetchDocuments(),
+      fetchTasks(),
+      updateSettingsSystemStats(),
+      loadTaskSyncSettings(),
+      loadDeliverySettings(),
+    ]);
+    if (typeof renderMacWorkspace === "function") renderMacWorkspace();
+
+    if (enabled && reset) {
+      showToast("Demo data reset to fresh sample library", "success");
+    } else if (enabled) {
+      showToast("Demo Mode enabled — showing isolated sample data", "success");
+    } else {
+      showToast("Demo Mode disabled — real library restored", "success");
+    }
+  } catch (e) {
+    console.error("Failed to toggle demo mode:", e);
+    showToast(`Demo Mode update failed: ${e.message}`, "error");
+    await loadDemoModeStatus();
+  } finally {
+    demoModeBusy = false;
+    if (toggle) toggle.disabled = false;
+    if (btnReset) btnReset.disabled = false;
+    if (btnExit) btnExit.disabled = false;
+  }
+}
+
+document.getElementById("toggle-demo-mode")?.addEventListener("change", (ev) => {
+  setDemoMode(Boolean(ev.target.checked), false);
+});
+
+document.getElementById("btn-demo-reset")?.addEventListener("click", () => {
+  setDemoMode(true, true);
+});
+
+document.getElementById("btn-demo-exit")?.addEventListener("click", () => {
+  setDemoMode(false, false);
+});
+
+document.getElementById("demo-mode-header-pill")?.addEventListener("click", () => {
+  navigateToView("settings", true);
+  setTimeout(() => {
+    document.getElementById("settings-demo")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, 60);
+});
+
+// --- Initialization & Routing ---
+setViewMode(state.viewMode);
+fetchStatus();
+if (!/^\/tasks\/?$/.test(location.pathname)) fetchTasks();
+fetchDocuments();
+
+// Surface Google OAuth callback result toast when returning to Settings
+try {
+  const oauthParams = new URLSearchParams(window.location.search);
+  if (oauthParams.get("google_tasks") === "connected") {
+    showToast("Google Tasks connected successfully!", "success");
+  } else if (oauthParams.get("google_tasks_error")) {
+    showToast(`Google Tasks connection failed: ${oauthParams.get("google_tasks_error")}`, "error");
+  }
+} catch (_) {}
+
+function restoreViewFromLocation() {
+  ++readerRequest;
+  const url = new URL(location.href);
+  const view = /^\/tasks\/?$/.test(url.pathname) ? "tasks" :
+    (url.searchParams.get("view") === "settings" ? "settings" : "library");
+  const docId = url.searchParams.get("read") || url.searchParams.get("doc");
+  if (state.currentDoc && !docId) closeReader(false);
+  navigateToView(view, false);
+  if (docId && view !== "settings") {
+    const page = url.searchParams.get("page");
+    openReader(docId, page === null ? null : Number.parseInt(page, 10));
+  }
+}
+
+window.addEventListener("popstate", restoreViewFromLocation);
+restoreViewFromLocation();

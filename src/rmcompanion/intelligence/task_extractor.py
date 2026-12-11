@@ -2,97 +2,29 @@
 
 from __future__ import annotations
 
-import hashlib
+import asyncio
 import json
 import logging
 import re
 import time
 import uuid
+from difflib import SequenceMatcher
 from typing import Any
 
 from rmcompanion.intelligence.provider import VisionProvider
 from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
 from rmcompanion.store.db import Database
+from rmcompanion.task_role import task_role_lock
+from rmcompanion.task_rules import (
+    GENERATED_TASK_TAG,
+    clean_task_text,
+    extract_tasks_from_text,
+    normalize_task_text,
+    source_fingerprint,
+)
 
 logger = logging.getLogger(__name__)
-
-
-def extract_tasks_from_text(text: str) -> list[dict[str, Any]]:
-    """Extract tasks from typed text according to spec rules.
-
-    Rules:
-    - Task starts at '*', '- [ ]', '[ ]', 'TODO:', or 'TODO'.
-    - An asterisk task runs until the next '*', a sentence-ending full stop, or a paragraph break.
-    - Checkbox tasks capture the line content.
-    - Processing runs sequentially to preserve document flow.
-    """
-    tasks: list[dict[str, Any]] = []
-    lines = text.splitlines()
-
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-
-        # 1. Asterisk marker at start of line: * or - *
-        star_match = re.match(r"^(?:-\s*)?\*\s*(.+)$", stripped)
-        if star_match:
-            content = star_match.group(1).strip()
-            # If multiple asterisks on the same line, stop at the next one
-            if "*" in content:
-                content = content.split("*")[0].strip()
-            # Stop at the first sentence-ending period
-            period_match = re.search(r"(?<!\b[a-zA-Z])\.(?:\s|$)", content)
-            if period_match:
-                task_text = content[: period_match.start() + 1].strip()
-            else:
-                task_text = content
-            if task_text:
-                tasks.append({"text": task_text, "marker": "star", "status": "open"})
-            continue
-
-        # 2. Checkbox open: - [ ] or [ ]
-        cb_open = re.match(r"^(?:-\s*)?\[\s*\]\s+(.+)$", stripped, re.IGNORECASE)
-        if cb_open:
-            clean = cb_open.group(1).strip()
-            if clean:
-                tasks.append({"text": clean, "marker": "checkbox", "status": "open"})
-            continue
-
-        # 3. Checkbox completed: - [x] or [x]
-        cb_done = re.match(r"^(?:-\s*)?\[[xX]\]\s+(.+)$", stripped)
-        if cb_done:
-            clean = cb_done.group(1).strip()
-            if clean:
-                tasks.append({"text": clean, "marker": "checkbox", "status": "completed"})
-            continue
-
-        # 4. TODO marker
-        todo_match = re.match(r"^(?:TODO\s*:?|FIXME\s*:?)\s*(.+)$", stripped, re.IGNORECASE)
-        if todo_match:
-            clean = todo_match.group(1).strip()
-            if clean:
-                tasks.append({"text": clean, "marker": "todo", "status": "open"})
-            continue
-
-        # 5. Embedded asterisk in line
-        if "*" in stripped:
-            parts = stripped.split("*")
-            for seg in parts[1:]:
-                seg = seg.strip()
-                if not seg:
-                    continue
-                period_match = re.search(r"(?<!\b[a-zA-Z])\.(?:\s|$)", seg)
-                if period_match:
-                    task_text = seg[: period_match.start() + 1].strip()
-                else:
-                    task_text = seg
-                task_text = re.sub(r"^[-•]\s*", "", task_text).strip()
-                if len(task_text) > 2 and not any(t["text"].lower() == task_text.lower() for t in tasks):
-                    tasks.append({"text": task_text, "marker": "star", "status": "open"})
-
-    return tasks
 
 
 TASKS_NOTEBOOK_STATE_KEY = "tasks_notebook_id"
@@ -130,48 +62,175 @@ class TaskExtractor:
         self.blob_store = blob_store
         self.exporter = exporter
         self.vision_provider = vision_provider
+        self._scan_lock = asyncio.Lock()
 
     def is_tasks_notebook(self, doc_id: str) -> bool:
-        """The consolidated Tasks notebook is generated from the task list, so never mine it for tasks."""
-        return doc_id == self.db.get_state(TASKS_NOTEBOOK_STATE_KEY, "")
+        """Generated task notebooks (consolidated Tasks + dedicated synced lists) must never be mined for new tasks."""
+        if not doc_id:
+            return False
+        if doc_id == self.db.get_state(TASKS_NOTEBOOK_STATE_KEY, ""):
+            return True
+        with self.db.connect() as conn:
+            if conn.execute("SELECT 1 FROM document_tags WHERE doc_id=? AND tag=? AND page_id=''",
+                            (doc_id, GENERATED_TASK_TAG)).fetchone():
+                return True
+        raw_cfg = self.db.get_state("task_sync_config", "")
+        if raw_cfg:
+            try:
+                cfg = json.loads(raw_cfg)
+                for sl in cfg.get("synced_lists", []):
+                    if sl.get("notebook_doc_id") == doc_id:
+                        return True
+            except Exception as exc:
+                logger.debug("Ignoring unreadable task_sync_config: %s", exc)
+        return False
+
+    async def analyze_generated_notebook_page(
+        self,
+        doc_id: str,
+        page_idx: int,
+        open_tasks: list[dict[str, Any]],
+    ) -> dict[str, list[str]]:
+        """Inspect an inked generated task notebook page for crossed-out tasks AND newly handwritten tasks.
+
+        Returns `{"completed": [task_id, ...], "added": [new_task_text, ...]}`.
+        """
+        if not self.vision_provider:
+            return {"completed": [], "added": []}
+
+        png_bytes = self.exporter.render_page_png(doc_id, page_idx=page_idx, dark_mode=False)
+        task_lines = "\n".join(f"- {t['clean_text']}" for t in open_tasks if t.get("clean_text")) or "(none)"
+        prompt = (
+            "This is a reMarkable checklist page. The user may have:\n"
+            "1. Crossed out, struck through, or drawn a checkmark inside the [ ] box of existing printed tasks.\n"
+            "2. Handwritten brand-new tasks onto the page (with or without a * or [ ] prefix).\n\n"
+            f"Candidate open printed tasks:\n{task_lines}\n\n"
+            "Return strictly a JSON object with two keys:\n"
+            '{"completed": ["EXACT task string from the candidate list that is crossed out or checked off"], '
+            '"added": ["clean text of any brand-new handwritten task added to the page"]}\n'
+            "Ignore tasks that have no completion mark. Do NOT include already-printed tasks in \"added\". "
+            "If nothing changed, return {\"completed\": [], \"added\": []}."
+        )
+        try:
+            resp_text = await self.vision_provider.analyze_image(
+                png_bytes,
+                prompt=prompt,
+                system_prompt="You are an expert handwriting reader. Return strictly raw JSON.",
+            )
+            clean_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp_text.strip(), flags=re.DOTALL)
+            parsed = json.loads(clean_json)
+
+            if isinstance(parsed, list):
+                completed_raw = parsed
+                added_raw: list[Any] = []
+            elif isinstance(parsed, dict):
+                completed_raw = parsed.get("completed") or []
+                added_raw = parsed.get("added") or []
+            else:
+                return {"completed": [], "added": []}
+
+            _norm = normalize_task_text
+
+            by_norm = {_norm(t["clean_text"]): t["id"] for t in open_tasks if t.get("clean_text")}
+            matched_ids: list[str] = []
+            for item in completed_raw:
+                text = _norm(str(item))
+                if not text:
+                    continue
+                if text in by_norm and by_norm[text] not in matched_ids:
+                    matched_ids.append(by_norm[text])
+                else:
+                    stripped = re.sub(r"^(?:\[\s*[xX]?\s*\]|-|\*)\s*", "", text)
+                    if stripped in by_norm and by_norm[stripped] not in matched_ids:
+                        matched_ids.append(by_norm[stripped])
+
+            existing_norms = set(by_norm.keys())
+            added_texts: list[str] = []
+            seen_added: set[str] = set()
+            for item in added_raw:
+                raw = re.sub(r"^(?:-\s*)?(?:\[\s*[xX]?\s*\]|\*)\s*", "", str(item).strip()).strip().rstrip(".")
+                norm = _norm(raw)
+                if raw and norm not in existing_norms and norm not in seen_added:
+                    seen_added.add(norm)
+                    added_texts.append(raw)
+
+            return {"completed": matched_ids, "added": added_texts}
+        except Exception as e:
+            logger.warning("Vision generated-notebook analysis failed for %s p%d: %s", doc_id, page_idx, e)
+            raise
 
     def extract_from_typed_page(self, doc_id: str, page_idx: int, typed_text: str) -> list[dict[str, Any]]:
         """Extract tasks from typed text and save into database."""
-        if self.is_tasks_notebook(doc_id):
-            return []
-        extracted = extract_tasks_from_text(typed_text)
-        saved: list[dict[str, Any]] = []
+        with task_role_lock(self.db):
+            if not self.db.task_engine_enabled or self.is_tasks_notebook(doc_id) or self.db.is_excluded_from_search(doc_id):
+                return []
+            return self._reconcile_pages(doc_id, {page_idx: extract_tasks_from_text(typed_text, bullet_aware=True)}, "typed")
 
-        for item in extracted:
-            raw_text = item["text"]
-            clean_text = raw_text.rstrip(".")
-            fingerprint = hashlib.sha256(f"{doc_id}:{page_idx}:{clean_text.lower()}".encode()).hexdigest()
-
-            task_record = {
-                "id": f"task_{uuid.uuid4().hex[:12]}",
-                "doc_id": doc_id,
-                "page_idx": page_idx,
-                "raw_text": raw_text,
-                "clean_text": clean_text,
-                "status": item["status"],
-                "marker_type": item["marker"],
-                "fingerprint": fingerprint,
-                "created_at": time.time(),
-                "completed_at": time.time() if item["status"] == "completed" else None,
-            }
-
-            self.db.upsert_task(task_record)
-            saved.append(task_record)
-
+    def _reconcile_pages(
+        self, doc_id: str, observations: dict[int, list[dict[str, str]]], source: str
+    ) -> list[dict[str, Any]]:
+        key = f"task_lines:{source}:{doc_id}"
+        incoming = {
+            str(idx): {source_fingerprint(doc_id, item["text"]): item for item in items if clean_task_text(item["text"])}
+            for idx, items in observations.items()
+        }
+        saved = []
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous_row = conn.execute("SELECT value FROM sync_state WHERE key=?", (key,)).fetchone()
+            previous = json.loads(previous_row[0]) if previous_row else {}
+            current = {**previous, **{page: list(items) for page, items in incoming.items()}}
+            present = {fp for keys in current.values() for fp in keys}
+            other = "typed" if source == "ink" else "ink"
+            other_row = conn.execute("SELECT value FROM sync_state WHERE key=?", (f"task_lines:{other}:{doc_id}",)).fetchone()
+            if other_row:
+                present.update(fp for keys in json.loads(other_row[0]).values() for fp in keys)
+            old = {fp for keys in previous.values() for fp in keys}
+            # Match moves before edits. A one-for-one replacement between unchanged
+            # neighbours represents an edit. A provider-linked task keeps its provider title.
+            for page, items in incoming.items():
+                before, after = previous.get(page, []), current[page]
+                for op, a, b, c, d in SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+                    if op != "replace" or b - a != d - c:
+                        continue
+                    for prior, new in zip(before[a:b], after[c:d]):
+                        if prior in present or new in old:
+                            continue
+                        text = items[new]["text"]
+                        conn.execute("""
+                            UPDATE OR IGNORE tasks SET fingerprint=?,
+                                clean_text=CASE WHEN external_id='' THEN ? ELSE clean_text END,
+                                raw_text=CASE WHEN external_id='' THEN ? ELSE raw_text END
+                            WHERE fingerprint=? AND status!='deleted'
+                        """, (new, clean_task_text(text), text, prior))
+            for fp in old - present:
+                conn.execute("""
+                    UPDATE tasks SET status='removed' WHERE fingerprint=? AND external_id=''
+                        AND status IN ('open','completed')
+                """, (fp,))
+            for page, items in incoming.items():
+                for fp, item in items.items():
+                    conn.execute("UPDATE tasks SET status=CASE WHEN completed_at IS NULL THEN 'open' ELSE 'completed' END "
+                                 "WHERE fingerprint=? AND status='removed'", (fp,))
+                    tid = self.db.write_task(conn, {
+                        "id": f"task_{uuid.uuid4().hex[:12]}", "doc_id": doc_id, "page_idx": int(page),
+                        "raw_text": item["text"], "clean_text": clean_task_text(item["text"]), "status": item["status"],
+                        "marker_type": item["marker"], "fingerprint": fp,
+                        "completed_at": time.time() if item["status"] == "completed" else None,
+                    })
+                    row = conn.execute("SELECT * FROM tasks WHERE id=? AND status!='deleted'", (tid,)).fetchone()
+                    if row:
+                        saved.append(dict(row))
+            conn.execute("INSERT OR REPLACE INTO sync_state VALUES (?, ?, ?)", (key, json.dumps(current), time.time()))
         return saved
 
-    async def extract_from_handwriting_page(
+    async def _read_handwriting_page(
         self,
         doc_id: str,
         page_idx: int,
     ) -> list[dict[str, Any]]:
         """Render page to PNG and query Vision Provider for handwritten tasks."""
-        if not self.vision_provider:
+        if not self.db.task_engine_enabled or self.is_tasks_notebook(doc_id) or not self.vision_provider:
             return []
 
         # Check if excluded
@@ -204,79 +263,80 @@ class TaskExtractor:
             clean_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp_text.strip(), flags=re.DOTALL)
             parsed = json.loads(clean_json)
             if not isinstance(parsed, list):
-                return []
+                raise TypeError("Expected a list of handwritten tasks")
 
-            saved: list[dict[str, Any]] = []
-            for item in parsed:
-                text = str(item.get("text", "")).strip()
-                if not text:
-                    continue
-                clean = text.rstrip(".")
-                fingerprint = hashlib.sha256(f"{doc_id}:{page_idx}:{clean.lower()}".encode()).hexdigest()
-                status = "completed" if item.get("status") == "completed" else "open"
-                marker = item.get("marker", "star")
-
-                task_record = {
-                    "id": f"task_{uuid.uuid4().hex[:12]}",
-                    "doc_id": doc_id,
-                    "page_idx": page_idx,
-                    "raw_text": text,
-                    "clean_text": clean,
-                    "status": status,
-                    "marker_type": marker,
-                    "fingerprint": fingerprint,
-                    "created_at": time.time(),
-                    "completed_at": time.time() if status == "completed" else None,
-                }
-                self.db.upsert_task(task_record)
-                saved.append(task_record)
-
-            return saved
+            items = [{"text": item["text"], "marker": "star",
+                      "status": "completed" if item.get("status") == "completed" else "open"}
+                     for item in parsed if isinstance(item, dict) and isinstance(item.get("text"), str)]
+            return items
 
         except Exception as e:
             logger.warning("Vision OCR task extraction failed for %s p%d: %s", doc_id, page_idx, e)
-            return []
+            raise
 
     async def scan_document_for_tasks(self, doc_id: str, page_idxs: list[int] | None = None) -> list[dict[str, Any]]:
         """Scan a document for tasks (typed text + vision if available).
 
         page_idxs limits the scan to those pages, so a sync only pays for vision OCR on pages that changed.
         """
-        doc = self.db.get_document(doc_id)
-        if not doc or doc.get("deleted") or self.is_tasks_notebook(doc_id):
+        async with self._scan_lock:
+            with task_role_lock(self.db):
+                return await self._scan_pages(doc_id, page_idxs)
+
+    async def _scan_pages(self, doc_id: str, page_idxs: list[int] | None) -> list[dict[str, Any]]:
+        from rmcompanion.editor.notebook_editor import (
+            extract_page_typed_text,
+            has_handwriting_strokes,
+        )
+
+        if not self.db.task_engine_enabled or self.is_tasks_notebook(doc_id) or self.db.is_excluded_from_search(doc_id):
             return []
-
-        all_tasks: list[dict[str, Any]] = []
-        # Only pages with pen strokes (.rm file) can hold handwritten tasks; book pages are skipped.
-        inked = {f["file_id"] for f in doc.get("files", []) if f["file_id"].endswith(".rm")}
-        pages = [
-            p for p in doc.get("pages", [])
-            if not p.get("deleted")
-            and f"{doc_id}/{p.get('page_id', '')}.rm" in inked
-            and (page_idxs is None or p.get("page_idx", 0) in page_idxs)
-        ]
-
-        # 1. First, check typed text indexed in FTS5
-        with self.db.connect() as conn:
-            cur = conn.execute(
-                "SELECT page_idx, content FROM search_index WHERE doc_id = ? AND source = 'typed_text'",
-                (doc_id,),
-            )
-            for row in cur.fetchall():
-                p_idx = row["page_idx"]
-                if page_idxs is not None and p_idx not in page_idxs:
-                    continue
-                tasks = self.extract_from_typed_page(doc_id, p_idx, row["content"])
-                all_tasks.extend(tasks)
-
-        # 2. If vision provider is configured, scan handwriting pages
-        if self.vision_provider and not self.db.is_excluded_from_search(doc_id):
-            for p in pages:
-                p_idx = p.get("page_idx", 0)
+        doc = self.db.get_document(doc_id)
+        if not doc or doc.get("deleted"):
+            return []
+        files = {f["file_id"]: f["blob_hash"] for f in doc["files"]}
+        typed = {}
+        ink = {}
+        saved = []
+        key = f"task_page_versions:{doc_id}"
+        versions = json.loads(self.db.get_state(key, "{}"))
+        active = set()
+        for page in doc["pages"]:
+            idx, pid = page["page_idx"], page["page_id"]
+            if page.get("deleted"):
+                continue
+            active.add(str(idx))
+            digest = files.get(f"{doc_id}/{pid}.rm", "")
+            version = [pid, digest, bool(self.vision_provider)]
+            if versions.get(str(idx)) == version or (page_idxs is not None and idx not in page_idxs):
+                continue
+            if digest and not self.blob_store.has(digest):
+                # A partial download can be retried on the next scan.
+                continue
+            data = self.blob_store.get(digest) if digest else b""
+            typed[idx] = extract_tasks_from_text(extract_page_typed_text(data, include_markers=True), bullet_aware=True)
+            if not has_handwriting_strokes(data):
+                ink[idx] = []
+            elif self.vision_provider:
+                cache_key = f"task_ocr:{doc_id}:{digest}"
+                cached = self.db.get_state(cache_key, "")
                 try:
-                    vision_tasks = await self.extract_from_handwriting_page(doc_id, p_idx)
-                    all_tasks.extend(vision_tasks)
-                except Exception as e:
-                    logger.debug("Page %d vision scan error: %s", p_idx, e)
-
-        return all_tasks
+                    if cached:
+                        ink[idx] = json.loads(cached)
+                    else:
+                        ink[idx] = await self._read_handwriting_page(doc_id, idx)
+                        self.db.set_state(cache_key, json.dumps(ink[idx]))
+                except Exception:
+                    logger.debug("Leaving page %s unscanned for OCR retry", pid)
+                    continue
+            versions[str(idx)] = version
+        for idx in versions.keys() - active:
+            typed[int(idx)] = []
+            ink[int(idx)] = []
+            del versions[idx]
+        if typed:
+            saved.extend(self._reconcile_pages(doc_id, typed, "typed"))
+        if ink:
+            saved.extend(self._reconcile_pages(doc_id, ink, "ink"))
+        self.db.set_state(key, json.dumps(versions))
+        return saved

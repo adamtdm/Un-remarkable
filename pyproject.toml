@@ -42,7 +42,7 @@ version = { attr = "rmcompanion.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-rmcompanion = ["web/static/*"]
+rmcompanion = ["web/static/*", "delivery/fonts/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
