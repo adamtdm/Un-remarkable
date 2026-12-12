@@ -37,8 +37,8 @@ from rmcompanion.task_role import task_role_lock
 from rmcompanion.tasks.sync_service import TaskSyncService
 from rmcompanion.web.api import get_router
 from rmcompanion.web.auth import ApiTokenAuthMiddleware, get_auth_router
-from rmcompanion.web.library_routes import get_library_router
 from rmcompanion.web.handwriting_routes import get_handwriting_router
+from rmcompanion.web.library_routes import get_library_router
 
 logger = logging.getLogger(__name__)
 

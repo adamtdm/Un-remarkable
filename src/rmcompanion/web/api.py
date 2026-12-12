@@ -33,7 +33,6 @@ from starlette.background import BackgroundTask
 
 from rmcompanion import __version__
 from rmcompanion.capabilities import CAPABILITIES
-from rmcompanion.capabilities import CAPABILITIES
 from rmcompanion.cloud.auth import AuthManager
 from rmcompanion.config import Settings
 from rmcompanion.converter.engine import (

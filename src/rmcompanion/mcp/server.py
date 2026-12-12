@@ -13,8 +13,8 @@ from rmcompanion import __version__
 from rmcompanion.cloud.client import RMCloudClient
 from rmcompanion.config import Settings, get_settings
 from rmcompanion.editor.notebook_editor import NotebookEditor
-from rmcompanion.intelligence.handwriting import HandwritingConverter
 from rmcompanion.intelligence.ask import ask_notes as run_ask_notes
+from rmcompanion.intelligence.handwriting import HandwritingConverter
 from rmcompanion.intelligence.meetings import Segment, format_transcript_segments
 from rmcompanion.intelligence.provider import NoAIProviderError
 from rmcompanion.intelligence.task_extractor import TaskExtractor
