@@ -5111,6 +5111,16 @@ window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") closeHandwritingModal();
     return;
   }
+  const askModal = document.getElementById("ask-modal");
+  if (askModal?.style.display === "flex") {
+    if (e.key === "Escape") closeAskModal();
+    return;
+  }
+  const meetingsModal = document.getElementById("meetings-modal");
+  if (meetingsModal?.style.display === "flex") {
+    if (e.key === "Escape") closeMeetingsModal();
+    return;
+  }
 
   if (state.currentView === "library" && el.readerView.style.display !== "flex" && !e.target.closest?.("input, textarea, select, [contenteditable]")) {
     if (e.key === "Escape" && (state.selectionMode || state.selectedDocIds.size > 0)) {
@@ -9073,10 +9083,24 @@ document.querySelectorAll("#mac-section-tabs .mac-section-tab").forEach((btn) =>
       event.preventDefault();
     }
     if (tab === "highlights") {
+      closeAskModal(false);
+      closeMeetingsModal(false);
       openHighlightsModal();
+      updateMacSectionTabActive(tab);
+    } else if (tab === "ask") {
+      document.getElementById("highlights-modal").style.display = "none";
+      closeMeetingsModal(false);
+      openAskModal();
+      updateMacSectionTabActive(tab);
+    } else if (tab === "meetings") {
+      document.getElementById("highlights-modal").style.display = "none";
+      closeAskModal(false);
+      openMeetingsModal();
       updateMacSectionTabActive(tab);
     } else {
       document.getElementById("highlights-modal").style.display = "none";
+      closeAskModal(false);
+      closeMeetingsModal(false);
       navigateToView(tab);
     }
   });
@@ -9355,3 +9379,162 @@ function restoreViewFromLocation() {
 
 window.addEventListener("popstate", restoreViewFromLocation);
 restoreViewFromLocation();
+
+// --- Ask your notes ---
+function openAskModal() {
+  const modal = document.getElementById("ask-modal");
+  if (!modal) return;
+  modal.style.display = "flex";
+  document.getElementById("ask-input")?.focus();
+}
+
+function closeAskModal(restoreTab = true) {
+  const modal = document.getElementById("ask-modal");
+  if (modal) modal.style.display = "none";
+  if (restoreTab && typeof updateMacSectionTabActive === "function") {
+    updateMacSectionTabActive(state.currentView);
+  }
+}
+
+async function submitAskQuestion(event) {
+  event.preventDefault();
+  const input = document.getElementById("ask-input");
+  const submitBtn = document.getElementById("btn-ask-submit");
+  const statusEl = document.getElementById("ask-status");
+  const resultEl = document.getElementById("ask-result");
+  const answerEl = document.getElementById("ask-answer");
+  const sourcesWrap = document.getElementById("ask-sources-wrap");
+  const sourcesEl = document.getElementById("ask-sources");
+  const question = (input?.value || "").trim();
+  if (!question || !statusEl || !resultEl || !answerEl || !sourcesWrap || !sourcesEl) return;
+
+  if (submitBtn) submitBtn.disabled = true;
+  statusEl.className = "ask-status";
+  statusEl.textContent = "Searching notes and asking AI…";
+  statusEl.style.display = "block";
+  resultEl.style.display = "none";
+
+  try {
+    const res = await fetch("/api/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`);
+    }
+    statusEl.style.display = "none";
+    answerEl.textContent = data.answer || "";
+    const sources = Array.isArray(data.sources) ? data.sources : [];
+    if (sources.length) {
+      sourcesEl.innerHTML = sources
+        .map(
+          (s) =>
+            `<button type="button" class="ask-source-item" data-doc-id="${escapeHtml(s.doc_id || "")}" data-page="${Number(s.page_idx) || 0}">
+              <div class="ask-source-header">
+                <span class="ask-source-title">${escapeHtml(s.title || s.doc_id || "Document")}</span>
+                <span class="ask-source-page">p. ${(Number(s.page_idx) || 0) + 1}</span>
+              </div>
+              <div class="ask-source-snippet">${escapeHtml(s.snippet || "")}</div>
+            </button>`,
+        )
+        .join("");
+      sourcesWrap.style.display = "block";
+    } else {
+      sourcesEl.innerHTML = "";
+      sourcesWrap.style.display = "none";
+    }
+    resultEl.style.display = "block";
+  } catch (err) {
+    statusEl.className = "ask-status is-error";
+    statusEl.textContent = err?.message || "Could not answer right now.";
+    statusEl.style.display = "block";
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+document.getElementById("btn-ask-toggle")?.addEventListener("click", openAskModal);
+document.getElementById("btn-ask-close")?.addEventListener("click", () => closeAskModal());
+document.getElementById("ask-modal")?.addEventListener("click", (e) => {
+  if (e.target.id === "ask-modal") closeAskModal();
+});
+document.getElementById("ask-form")?.addEventListener("submit", submitAskQuestion);
+document.getElementById("ask-sources")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-doc-id]");
+  if (!btn || !btn.dataset.docId) return;
+  closeAskModal();
+  openReader(btn.dataset.docId, Number(btn.dataset.page || 0));
+});
+
+// --- Meetings list ---
+function formatMeetingDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function closeMeetingsModal(restoreTab = true) {
+  const modal = document.getElementById("meetings-modal");
+  if (modal) modal.style.display = "none";
+  if (restoreTab && typeof updateMacSectionTabActive === "function") {
+    updateMacSectionTabActive(state.currentView);
+  }
+}
+
+async function loadMeetingsList() {
+  const listEl = document.getElementById("meetings-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<p class="side-empty">Loading meetings…</p>`;
+  try {
+    const res = await fetch("/api/meetings");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const meetings = await res.json();
+    if (!Array.isArray(meetings) || !meetings.length) {
+      listEl.innerHTML = `<p class="side-empty">No meetings yet. Meetings sent from your Mac or Android app appear here.</p>`;
+      return;
+    }
+    listEl.innerHTML = meetings
+      .map((m) => {
+        const status = m.status || "processing";
+        const openBtn = m.doc_id
+          ? `<button type="button" class="btn btn-sm btn-primary" data-meeting-doc="${escapeHtml(m.doc_id)}">Open notes</button>`
+          : "";
+        return `<div class="meeting-row">
+          <div class="meeting-row-main">
+            <div class="meeting-row-title">${escapeHtml(m.title || m.id)}</div>
+            <div class="meeting-row-meta">${escapeHtml(formatMeetingDate(m.started_at))}</div>
+          </div>
+          <div class="meeting-row-actions">
+            <span class="meeting-status-badge status-${escapeHtml(status)}">${escapeHtml(status)}</span>
+            ${openBtn}
+          </div>
+        </div>`;
+      })
+      .join("");
+  } catch (err) {
+    listEl.innerHTML = `<p class="side-empty">Couldn't load meetings: ${escapeHtml(err?.message || "unknown error")}</p>`;
+  }
+}
+
+async function openMeetingsModal() {
+  const modal = document.getElementById("meetings-modal");
+  if (!modal) return;
+  modal.style.display = "flex";
+  await loadMeetingsList();
+}
+
+document.getElementById("btn-meetings-toggle")?.addEventListener("click", openMeetingsModal);
+document.getElementById("btn-meetings-close")?.addEventListener("click", () => closeMeetingsModal());
+document.getElementById("btn-meetings-refresh")?.addEventListener("click", loadMeetingsList);
+document.getElementById("meetings-modal")?.addEventListener("click", (e) => {
+  if (e.target.id === "meetings-modal") closeMeetingsModal();
+});
+document.getElementById("meetings-list")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-meeting-doc]");
+  if (!btn || !btn.dataset.meetingDoc) return;
+  closeMeetingsModal();
+  openReader(btn.dataset.meetingDoc, 0);
+});

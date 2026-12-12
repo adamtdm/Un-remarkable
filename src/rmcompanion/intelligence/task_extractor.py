@@ -18,6 +18,8 @@ from rmcompanion.store.db import Database
 from rmcompanion.task_role import task_role_lock
 from rmcompanion.task_rules import (
     GENERATED_TASK_TAG,
+    MEETING_NOTES_TAG,
+    MEETING_PENDING_TAG,
     clean_task_text,
     extract_tasks_from_text,
     normalize_task_text,
@@ -67,14 +69,14 @@ class TaskExtractor:
         self._scan_lock = asyncio.Lock()
 
     def is_tasks_notebook(self, doc_id: str) -> bool:
-        """Generated task notebooks (consolidated Tasks + dedicated synced lists) must never be mined for new tasks."""
+        """Skip generated task lists and meetings. Meeting actions have their own ownership rules."""
         if not doc_id:
             return False
         if doc_id == self.db.get_state(TASKS_NOTEBOOK_STATE_KEY, ""):
             return True
         with self.db.connect() as conn:
-            if conn.execute("SELECT 1 FROM document_tags WHERE doc_id=? AND tag=? AND page_id=''",
-                            (doc_id, GENERATED_TASK_TAG)).fetchone():
+            if conn.execute("SELECT 1 FROM document_tags WHERE doc_id=? AND tag IN (?,?,?) AND page_id=''",
+                            (doc_id, GENERATED_TASK_TAG, MEETING_PENDING_TAG, MEETING_NOTES_TAG)).fetchone():
                 return True
         raw_cfg = self.db.get_state("task_sync_config", "")
         if raw_cfg:

@@ -66,6 +66,7 @@ class SyncEngine:
         self.exporter = exporter or Exporter(db=self.db, blob_store=self.blob_store, settings=self.settings)
         self.delivery_manager = delivery_manager
         self.on_pages_changed = on_pages_changed
+        self.on_sync_complete: Callable[[], Awaitable[None]] | None = None
         self.task_sync_service = task_sync_service
 
         self._task: asyncio.Task[None] | None = None
@@ -107,7 +108,16 @@ class SyncEngine:
         }
 
     async def sync_once(self) -> dict[str, Any]:
-        """Perform a single sync cycle."""
+        """Process pending notebooks outside the sync lock, including on unchanged roots."""
+        result = await self._pull()
+        if result.get("status") == "idle" and self.on_sync_complete:
+            try:
+                await self.on_sync_complete()
+            except Exception as exc:
+                logger.warning("Post-sync processing failed (%s)", type(exc).__name__)
+        return result
+
+    async def _pull(self) -> dict[str, Any]:
         if self.demo_mode:
             return {"status": "demo", "demo_mode": True}
 
@@ -699,7 +709,7 @@ class SyncEngine:
         self.spawn(self.push_local_notebook(res["id"]))
         return res
 
-    async def push_local_notebook(self, doc_id: str) -> bool:
+    async def push_local_notebook(self, doc_id: str, *, expected_hash: str = "") -> bool:
         """Upload a locally built notebook to the cloud under its own ID, replacing any older copy.
 
         Used for every notebook we create or edit (Tasks, Quick Notes, typed pages, Markdown
@@ -728,9 +738,9 @@ class SyncEngine:
                 if row:
                     known.add(row[0])
                 return await self._push_notebook(doc, known)
-        return await self._push_notebook(doc)
+        return await self._push_notebook(doc, {expected_hash} if expected_hash else None, require_existing=bool(expected_hash))
 
-    async def _push_notebook(self, doc: dict[str, Any], known: set[str] | None = None) -> bool:
+    async def _push_notebook(self, doc: dict[str, Any], known: set[str] | None = None, *, require_existing: bool = False) -> bool:
         doc_id = doc["id"]
         async with self._sync_lock:
             try:
@@ -751,8 +761,8 @@ class SyncEngine:
                 entries, _, _ = await self.client.get_root_index(root_hash)
                 if known is not None:
                     remote = next((e.hash for e in entries if e.doc_id == doc_id), None)
-                    if remote and remote != new_doc_hash and remote not in known:
-                        logger.info("Pulling newer tablet edits before publishing Tasks notebook %s", doc_id)
+                    if (remote or require_existing) and remote != new_doc_hash and remote not in known:
+                        logger.info("Pulling newer tablet edits before publishing notebook %s", doc_id)
                         self.trigger()
                         return False
                 doc_entry = Entry(
@@ -769,7 +779,7 @@ class SyncEngine:
                     new_root_hash, new_root_bytes, "root.docSchema", content_type="text/plain; charset=UTF-8"
                 )
                 await self.client.update_root(new_root_hash, gen, broadcast=True)
-                if known is not None:
+                if known is not None and not require_existing:
                     self.db.set_state(f"task_published_hash:{doc_id}", new_doc_hash)
                 # Not recording the new root as synced: the next sync pulls it back, so the local
                 # record matches exactly what the cloud holds.

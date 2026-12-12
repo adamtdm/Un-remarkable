@@ -33,6 +33,7 @@ from starlette.background import BackgroundTask
 
 from rmcompanion import __version__
 from rmcompanion.capabilities import CAPABILITIES
+from rmcompanion.capabilities import CAPABILITIES
 from rmcompanion.cloud.auth import AuthManager
 from rmcompanion.config import Settings
 from rmcompanion.converter.engine import QUALITY_PROFILES, ConverterEngine
@@ -63,6 +64,7 @@ from rmcompanion.task_role import task_role_lock
 from rmcompanion.tasks.handover import TaskStore
 from rmcompanion.tasks.models import ProviderKind, RoutingTarget
 from rmcompanion.tasks.sync_service import TaskSyncService
+from rmcompanion.web.intelligence import intelligence_router
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +279,7 @@ def get_router(
         task_extractor=task_extractor,
         settings=settings,
     )
+    r.include_router(intelligence_router(tss))
     demo = demo_manager or DemoManager(
         db=db,
         blob_store=blob_store,
