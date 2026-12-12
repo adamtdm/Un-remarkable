@@ -460,6 +460,12 @@
         </button>
         <button id="btn-reader-type-toggle" class="btn btn-sm btn-primary" title="Open distraction-free typed text editor">⌨ Type</button>
         <button id="btn-reader-convert-text" class="btn btn-sm" title="Convert handwritten notes to text" style="display: none;">Convert to text</button>
+        <div id="epub-font-controls" class="epub-font-controls" style="display: none;">
+          <button id="btn-epub-font-down" class="btn btn-icon btn-sm" title="Smaller text (-)" aria-label="Smaller text">A−</button>
+          <span id="epub-font-scale-label" class="epub-font-scale-label">100%</span>
+          <button id="btn-epub-font-up" class="btn btn-icon btn-sm" title="Larger text (+)" aria-label="Larger text">A+</button>
+        </div>
+        <button id="btn-epub-layout-toggle" class="btn" style="display: none;" title="Switch between reflowable text and original tablet layout">Original layout</button>
         <button id="btn-fit-toggle" class="btn" title="Toggle Fit Mode">Fit Width</button>
         <button id="btn-two-page-toggle" class="btn" title="Show one or two pages side by side, remembered per book (2)" aria-pressed="false">1 Page</button>
         <button id="btn-page-dark-toggle" class="btn" title="Toggle Inverted Dark Mode for Document">Dark: On</button>
@@ -551,6 +557,9 @@
       <div id="reader-canvas-wrapper">
         <!-- SVG will be loaded here -->
       </div>
+      <div id="reader-epub-wrapper" class="reader-epub-wrapper" style="display: none;">
+        <iframe id="reader-epub-frame" class="reader-epub-frame" title="EPUB chapter content" sandbox="allow-same-origin"></iframe>
+      </div>
       <!-- Contents / Bookmarks / Highlights panel -->
       <aside id="reader-side-panel" class="reader-side-panel" style="display: none;" aria-label="Contents, bookmarks and highlights">
         <div class="side-panel-header">
@@ -589,13 +598,13 @@
 
       <div id="reader-page-indicator" class="reader-page-indicator" role="button" tabindex="0" title="Click or press 'g' to jump to page" aria-label="Page jump indicator">
         <span class="reader-page-display" id="reader-page-display">
-          <span class="reader-page-label">Page</span>
+          <span class="reader-page-label" id="reader-page-label">Page</span>
           <span class="reader-page-current-pill" id="reader-page-current-pill"><span id="reader-page-current">1</span></span>
           <span class="reader-page-separator">of</span>
           <span id="reader-page-total">1</span>
         </span>
         <form class="reader-page-jump-form" id="reader-page-jump-form" style="display: none;" onsubmit="return false;">
-          <span class="reader-page-label">Page</span>
+          <span class="reader-page-label" id="reader-page-label-edit">Page</span>
           <input
             type="number"
             id="reader-page-input"
@@ -641,7 +650,7 @@
       </div>
 
       <p class="modal-desc">
-        Tuned specifically for reMarkable devices (Paper Pro, RM2, RM1). Converts bulky PDFs, fixed-layout EPUBs, and CBZ comics into single-layer, fast-rendering PDFs with instant page turns.
+        Tuned specifically for reMarkable devices (Paper Pro, RM2, RM1). Converts bulky PDFs, fixed-layout EPUBs, CBZ comics, and JPG, PNG or WebP images into single-layer, fast-rendering PDFs with instant page turns.
       </p>
 
       <div class="converter-source-section">
@@ -650,7 +659,7 @@
           <input type="text" id="converter-doc-name" class="modal-input" readonly placeholder="Select a document or upload a file">
           <input type="hidden" id="converter-doc-id">
           <button id="btn-converter-upload-trigger" class="btn">Choose External File...</button>
-          <input type="file" id="converter-file-input" style="display: none;" accept=".pdf,.epub,.cbz">
+          <input type="file" id="converter-file-input" style="display: none;" accept=".pdf,.epub,.cbz,.jpg,.jpeg,.png,.webp">
         </div>
       </div>
 
@@ -2368,6 +2377,20 @@
             <span>Distraction-free reading without bars</span>
           </div>
         </button>
+        <button id="tray-reader-epub-layout" class="tray-action-btn" style="display: none;">
+          <span class="tray-btn-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
+          </span>
+          <div class="tray-btn-text">
+            <strong id="tray-reader-epub-layout-label">Original Layout</strong>
+            <span>Switch between reflowable EPUB text and tablet PDF layout</span>
+          </div>
+        </button>
+        <div id="tray-reader-epub-font" class="tray-epub-font-row" style="display: none;">
+          <button id="tray-reader-epub-font-down" class="btn btn-sm" type="button" aria-label="Smaller text">A−</button>
+          <span id="tray-reader-epub-font-label" class="epub-font-scale-label">100%</span>
+          <button id="tray-reader-epub-font-up" class="btn btn-sm" type="button" aria-label="Larger text">A+</button>
+        </div>
         <button id="tray-reader-dark-toggle" class="tray-action-btn">
           <span class="tray-btn-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"></circle><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"></path></svg>
@@ -2478,12 +2501,12 @@
 
       <div class="modal-body-content">
         <p class="modal-hint" style="margin-bottom: 0.75rem;">
-          Import multiple PDF, EPUB, or Markdown files into your reMarkable library at once.
+          Import documents and images together. Each image becomes a one-page PDF.
         </p>
 
         <div class="form-group" style="margin-bottom: 1rem;">
-          <label style="font-size: 0.85rem; font-weight: 500; display: block; margin-bottom: 0.35rem;">Select Files (PDF, EPUB, CBZ, MD, TXT):</label>
-          <input type="file" id="bulk-import-files" multiple accept=".pdf,.epub,.cbz,.md,.markdown,.txt" class="modal-input" style="width: 100%; box-sizing: border-box; padding: 0.5rem;">
+          <label style="font-size: 0.85rem; font-weight: 500; display: block; margin-bottom: 0.35rem;">Select Files (PDF, EPUB, CBZ, JPG, PNG, WebP, MD, TXT):</label>
+          <input type="file" id="bulk-import-files" multiple accept=".pdf,.epub,.cbz,.jpg,.jpeg,.png,.webp,.md,.markdown,.txt" class="modal-input" style="width: 100%; box-sizing: border-box; padding: 0.5rem;">
           <div id="bulk-import-file-count" style="font-size: 0.78rem; color: var(--text-muted); margin-top: 0.25rem;">0 files selected</div>
         </div>
 
@@ -2503,6 +2526,16 @@
           </span>
         </div>
 
+        <div class="form-group" style="margin-bottom: 1rem;">
+          <label for="bulk-import-quality">Conversion quality</label>
+          <select id="bulk-import-quality" class="modal-input">
+            <option value="1">Smallest</option>
+            <option value="2">Compact</option>
+            <option value="3" selected>Balanced</option>
+            <option value="4">Sharp</option>
+            <option value="5">Best</option>
+          </select>
+        </div>
         <div class="form-group" style="margin-bottom: 1rem;">
           <label for="bulk-import-folder" style="font-size: 0.85rem; font-weight: 500; display: block; margin-bottom: 0.35rem;">Destination Folder:</label>
           <select id="bulk-import-folder" class="modal-input" style="width: 100%;">

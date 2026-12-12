@@ -90,6 +90,10 @@ const state = {
   currentPageIdx: 0,
   pageDarkMode: true,
   fitMode: "fit-page",
+  epubMode: false,
+  epubManifest: null,
+  epubChapterIdx: 0,
+  epubFontScale: Math.min(2.0, Math.max(0.7, Number(localStorage.getItem("rmc_epub_font_scale")) || 1.0)),
   pageTurnMode: localStorage.getItem("rmc_page_turn_mode") || "both",
   appTheme: localStorage.getItem("rmc_theme") || "dark",
   themePreference: localStorage.getItem("rmc_theme_pref") || "auto",
@@ -335,6 +339,8 @@ const el = {
   readerTitle: document.getElementById("reader-title"),
   readerPageIndicator: document.getElementById("reader-page-indicator"),
   readerPageDisplay: document.getElementById("reader-page-display"),
+  readerPageLabel: document.getElementById("reader-page-label"),
+  readerPageLabelEdit: document.getElementById("reader-page-label-edit"),
   readerPageCurrent: document.getElementById("reader-page-current"),
   readerPageTotal: document.getElementById("reader-page-total"),
   readerPageJumpForm: document.getElementById("reader-page-jump-form"),
@@ -370,6 +376,13 @@ const el = {
   readerMoreMenuDesktop: document.getElementById("reader-more-menu-desktop"),
   btnReaderOpenTab: document.getElementById("btn-reader-open-tab"),
   readerCanvasWrapper: document.getElementById("reader-canvas-wrapper"),
+  readerEpubWrapper: document.getElementById("reader-epub-wrapper"),
+  readerEpubFrame: document.getElementById("reader-epub-frame"),
+  epubFontControls: document.getElementById("epub-font-controls"),
+  btnEpubFontDown: document.getElementById("btn-epub-font-down"),
+  btnEpubFontUp: document.getElementById("btn-epub-font-up"),
+  epubFontScaleLabel: document.getElementById("epub-font-scale-label"),
+  btnEpubLayoutToggle: document.getElementById("btn-epub-layout-toggle"),
   readerContent: document.getElementById("reader-content"),
   readerClickZones: document.getElementById("reader-click-zones"),
   zonePrev: document.getElementById("zone-prev"),
@@ -619,6 +632,12 @@ const el = {
   trayReaderConvertText: document.getElementById("tray-reader-convert-text"),
   trayReaderFullscreen: document.getElementById("tray-reader-fullscreen"),
   trayReaderFullscreenLabel: document.getElementById("tray-reader-fullscreen-label"),
+  trayReaderEpubLayout: document.getElementById("tray-reader-epub-layout"),
+  trayReaderEpubLayoutLabel: document.getElementById("tray-reader-epub-layout-label"),
+  trayReaderEpubFont: document.getElementById("tray-reader-epub-font"),
+  trayReaderEpubFontDown: document.getElementById("tray-reader-epub-font-down"),
+  trayReaderEpubFontUp: document.getElementById("tray-reader-epub-font-up"),
+  trayReaderEpubFontLabel: document.getElementById("tray-reader-epub-font-label"),
   trayReaderDarkToggle: document.getElementById("tray-reader-dark-toggle"),
   trayReaderDarkLabel: document.getElementById("tray-reader-dark-label"),
   trayReaderFitToggle: document.getElementById("tray-reader-fit-toggle"),
@@ -2909,14 +2928,14 @@ async function uploadExternalFiles(fileList, targetFolderId, targetFolderName) {
   if (!fileList || fileList.length === 0) return;
   const files = Array.from(fileList);
 
-  const allowedExts = [".pdf", ".epub", ".cbz", ".md", ".markdown", ".txt"];
+  const allowedExts = [".pdf", ".epub", ".cbz", ".jpg", ".jpeg", ".png", ".webp", ".md", ".markdown", ".txt"];
   const validFiles = files.filter((f) => {
     const lower = f.name.toLowerCase();
     return allowedExts.some((ext) => lower.endsWith(ext));
   });
 
   if (validFiles.length === 0) {
-    showToast("Unsupported file type. Drop PDF, EPUB, CBZ, Markdown or TXT files.", "error");
+    showToast("Unsupported file type. Drop PDF, EPUB, CBZ, JPG, PNG, WebP, Markdown or TXT files.", "error");
     return;
   }
 
@@ -3422,6 +3441,19 @@ if (el.trayReaderDarkToggle) {
   });
 }
 
+if (el.trayReaderEpubLayout) {
+  el.trayReaderEpubLayout.addEventListener("click", () => {
+    closeReaderOptionsTray();
+    toggleEpubLayout();
+  });
+}
+if (el.trayReaderEpubFontDown) {
+  el.trayReaderEpubFontDown.addEventListener("click", () => setEpubFontScale(state.epubFontScale - 0.1));
+}
+if (el.trayReaderEpubFontUp) {
+  el.trayReaderEpubFontUp.addEventListener("click", () => setEpubFontScale(state.epubFontScale + 0.1));
+}
+
 if (el.trayReaderTwoPageToggle) {
   el.trayReaderTwoPageToggle.addEventListener("click", () => {
     closeReaderOptionsTray();
@@ -3652,7 +3684,7 @@ function renderPages(svgTexts) {
     const w = vb.length === 4 && vb[2] > 0 ? vb[2] : Number(svgEl.getAttribute("width")) || 0;
     const h = vb.length === 4 && vb[3] > 0 ? vb[3] : Number(svgEl.getAttribute("height")) || 0;
     // Standard reMarkable portrait ratio is 4:3 (~1.33); taller SVGs are vertically scrolled infinite pages.
-    if (w > 0 && h / w > 1.55) {
+    if (w > 0 && h / w > 1.45) {
       svgEl.classList.add("tall-page");
       hasTallPage = true;
     }
@@ -3660,6 +3692,306 @@ function renderPages(svgTexts) {
   el.readerCanvasWrapper.classList.toggle("has-tall-page", hasTallPage);
   el.readerView?.classList.toggle("has-tall-page", hasTallPage);
 }
+
+// --- Reflowable EPUB Reader ---
+function docHasEpub(doc) {
+  return Boolean((doc?.files || []).some((f) => (f.file_id || "").toLowerCase().endsWith(".epub")));
+}
+
+function docHasPdf(doc) {
+  return Boolean((doc?.files || []).some((f) => (f.file_id || "").toLowerCase().endsWith(".pdf")));
+}
+
+function epubFractionOfChapter(chapters, index) {
+  if (!Array.isArray(chapters) || chapters.length === 0 || index <= 0) return 0;
+  const weights = chapters.map((c) => Math.max(Number(c.size) || 1, 1));
+  const total = weights.reduce((a, b) => a + b, 0);
+  if (total <= 0) return 0;
+  let before = 0;
+  const end = Math.min(index, weights.length);
+  for (let i = 0; i < end; i++) before += weights[i];
+  return before / total;
+}
+
+function epubChapterAtFraction(chapters, fraction) {
+  if (!Array.isArray(chapters) || chapters.length === 0) return 0;
+  const f = Math.max(0, Math.min(Number(fraction) || 0, 1));
+  const weights = chapters.map((c) => Math.max(Number(c.size) || 1, 1));
+  const total = weights.reduce((a, b) => a + b, 0);
+  if (total <= 0) return 0;
+  let acc = 0;
+  for (let i = 0; i < weights.length; i++) {
+    acc += weights[i] / total;
+    if (f < acc) return i;
+  }
+  return Math.max(chapters.length - 1, 0);
+}
+
+function epubTabletPageCount(doc) {
+  const active = (doc?.pages || []).filter((p) => !p.deleted).length;
+  return Math.max(active, Number(doc?.page_count) || 0);
+}
+
+function epubInitialChapter(doc, chapters, storedPos = null, explicitPageIdx = null) {
+  if (!Array.isArray(chapters) || chapters.length === 0) return 0;
+  const pageCount = epubTabletPageCount(doc);
+  if (explicitPageIdx !== null && explicitPageIdx !== undefined && !isNaN(explicitPageIdx) && pageCount > 1) {
+    return epubChapterAtFraction(chapters, Number(explicitPageIdx) / pageCount);
+  }
+  const hasLocal = storedPos && typeof storedPos.chapter === "number" && !isNaN(storedPos.chapter);
+  const localChapter = hasLocal ? Math.max(0, Math.min(storedPos.chapter, chapters.length - 1)) : 0;
+  const localTime = hasLocal ? (Number(storedPos.time) || 0) : 0;
+  const rawOpened = Number(doc?.last_opened) || 0;
+  const tabletTime = rawOpened > 1e11 ? rawOpened / 1000 : rawOpened;
+  const lastPage = Number(doc?.last_opened_page) || 0;
+  if ((!hasLocal || tabletTime > localTime + 60) && pageCount > 1 && lastPage > 0) {
+    return epubChapterAtFraction(chapters, lastPage / pageCount);
+  }
+  return localChapter;
+}
+
+function epubTabletPageForChapter(doc, chapters, chapterIdx) {
+  const pageCount = epubTabletPageCount(doc);
+  if (pageCount <= 1) return null;
+  const frac = epubFractionOfChapter(chapters, chapterIdx);
+  return Math.max(0, Math.min(pageCount - 1, Math.floor(frac * pageCount)));
+}
+
+function epubReadingCss(dark, fontScale) {
+  const bg = dark ? "#18181b" : "#fbfaf7";
+  const fg = dark ? "#e4e4e7" : "#1c1917";
+  const link = dark ? "#93c5fd" : "#1d4ed8";
+  const px = Math.round(18 * Math.min(2.0, Math.max(0.7, Number(fontScale) || 1.0)));
+  return [
+    `html { background: ${bg} !important; }`,
+    `body { background: ${bg} !important; color: ${fg} !important; max-width: 40em; margin: 2.5em auto !important; padding: 0 1.5em 5em !important; font: ${px}px/1.65 "New York", Georgia, serif !important; overflow-wrap: break-word; }`,
+    `p, li, span, div, h1, h2, h3, h4, h5, h6, blockquote, dd, dt, figcaption, td, th { color: ${fg} !important; background: transparent !important; }`,
+    `a { color: ${link} !important; }`,
+    `img, svg { max-width: 100% !important; height: auto !important; ${dark ? "filter: brightness(0.9);" : ""} }`,
+  ].join("\n");
+}
+
+function readStoredEpubPos(docId) {
+  try {
+    const raw = localStorage.getItem(`rmc_epub_pos_${docId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeStoredEpubPos(docId, chapterIdx) {
+  try {
+    localStorage.setItem(
+      `rmc_epub_pos_${docId}`,
+      JSON.stringify({ chapter: chapterIdx, time: Date.now() / 1000 }),
+    );
+  } catch (_) {}
+}
+
+let epubPendingFragment = "";
+
+function applyEpubStyles() {
+  const frame = el.readerEpubFrame;
+  if (!frame || !state.epubMode) return;
+  try {
+    const fdoc = frame.contentDocument;
+    if (!fdoc) return;
+    let styleEl = fdoc.getElementById("unremarkable-style");
+    if (!styleEl) {
+      styleEl = fdoc.createElement("style");
+      styleEl.id = "unremarkable-style";
+      (fdoc.head || fdoc.documentElement)?.appendChild(styleEl);
+    }
+    styleEl.textContent = epubReadingCss(state.pageDarkMode, state.epubFontScale);
+  } catch (_) {}
+}
+
+function updateEpubControls() {
+  const doc = state.currentDoc;
+  const hasEpub = docHasEpub(doc);
+  const hasPdf = docHasPdf(doc);
+  const inEpub = Boolean(state.epubMode);
+  const scalePct = `${Math.round(state.epubFontScale * 100)}%`;
+
+  el.readerView?.classList.toggle("epub-mode", inEpub);
+  if (el.readerEpubWrapper) el.readerEpubWrapper.style.display = inEpub ? "flex" : "none";
+  if (el.readerCanvasWrapper) el.readerCanvasWrapper.style.display = inEpub ? "none" : "flex";
+  if (el.epubFontControls) el.epubFontControls.style.display = inEpub ? "inline-flex" : "none";
+  if (el.epubFontScaleLabel) el.epubFontScaleLabel.textContent = scalePct;
+  if (el.trayReaderEpubFont) el.trayReaderEpubFont.style.display = inEpub ? "flex" : "none";
+  if (el.trayReaderEpubFontLabel) el.trayReaderEpubFontLabel.textContent = scalePct;
+
+  const canSwitchLayout = hasEpub && hasPdf;
+  const toggleLabel = inEpub ? "Original layout" : "Reflowable";
+  if (el.btnEpubLayoutToggle) {
+    el.btnEpubLayoutToggle.style.display = canSwitchLayout ? "" : "none";
+    el.btnEpubLayoutToggle.textContent = toggleLabel;
+  }
+  if (el.trayReaderEpubLayout) {
+    el.trayReaderEpubLayout.style.display = canSwitchLayout ? "" : "none";
+  }
+  if (el.trayReaderEpubLayoutLabel) {
+    el.trayReaderEpubLayoutLabel.textContent = toggleLabel;
+  }
+  if (el.readerPageLabel) el.readerPageLabel.textContent = inEpub ? "Chapter" : "Page";
+  if (el.readerPageLabelEdit) el.readerPageLabelEdit.textContent = inEpub ? "Chapter" : "Page";
+}
+
+function setEpubFontScale(nextScale) {
+  const clamped = Math.round(Math.min(2.0, Math.max(0.7, Number(nextScale) || 1.0)) * 10) / 10;
+  state.epubFontScale = clamped;
+  try {
+    localStorage.setItem("rmc_epub_font_scale", String(clamped));
+  } catch (_) {}
+  updateEpubControls();
+  applyEpubStyles();
+}
+
+function loadEpubChapter(chapterIdx, fragment = "", syncPosition = true) {
+  const doc = state.currentDoc;
+  const chapters = state.epubManifest?.chapters || [];
+  if (!doc || !state.epubMode || chapters.length === 0) return false;
+  const target = Math.max(0, Math.min(Number(chapterIdx) || 0, chapters.length - 1));
+  state.epubChapterIdx = target;
+  epubPendingFragment = fragment || "";
+  const ch = chapters[target];
+
+  if (el.readerPageCurrent) el.readerPageCurrent.textContent = String(target + 1);
+  if (el.readerPageTotal) el.readerPageTotal.textContent = String(chapters.length);
+  if (el.readerPageTotalEdit) el.readerPageTotalEdit.textContent = String(chapters.length);
+  if (el.readerPageInput && document.activeElement !== el.readerPageInput) {
+    el.readerPageInput.value = String(target + 1);
+    el.readerPageInput.max = String(chapters.length);
+  }
+  if (el.readerScrubber) {
+    el.readerScrubber.max = String(chapters.length);
+    el.readerScrubber.value = String(target + 1);
+    const wrap = el.readerScrubber.closest?.(".reader-scrubber-wrap");
+    if (wrap) wrap.hidden = chapters.length <= 1;
+  }
+  if (el.btnPagePrev) el.btnPagePrev.disabled = target <= 0;
+  if (el.btnPageNext) el.btnPageNext.disabled = target >= chapters.length - 1;
+
+  if (el.readerEpubFrame) {
+    el.readerEpubFrame.src = `/api/documents/${encodeURIComponent(doc.id)}/epub/item?path=${encodeURIComponent(ch.path)}`;
+  }
+
+  writeStoredEpubPos(doc.id, target);
+  if (syncPosition) {
+    const tabletPage = epubTabletPageForChapter(doc, chapters, target);
+    if (tabletPage !== null) {
+      state.currentPageIdx = tabletPage;
+      saveDocumentPosition(doc.id, tabletPage);
+    }
+  }
+  if (sidePanelTab === "toc" && isSidePanelOpen()) markCurrentChapter();
+  return true;
+}
+
+async function startEpubReader(doc, explicitPageIdx = null) {
+  stopScrollReader();
+  const res = await fetch(`/api/documents/${encodeURIComponent(doc.id)}/epub/manifest`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const manifest = await res.json();
+  if (state.currentDoc !== doc) return false;
+  if (!manifest.chapters || manifest.chapters.length === 0) {
+    throw new Error("EPUB has no readable chapters");
+  }
+  state.epubManifest = manifest;
+  state.epubMode = true;
+  updateEpubControls();
+  const startCh = epubInitialChapter(doc, manifest.chapters, readStoredEpubPos(doc.id), explicitPageIdx);
+  loadEpubChapter(startCh, "", explicitPageIdx !== null);
+  return true;
+}
+
+function stopEpubReader() {
+  state.epubMode = false;
+  state.epubManifest = null;
+  state.epubChapterIdx = 0;
+  epubPendingFragment = "";
+  if (el.readerEpubFrame) el.readerEpubFrame.src = "about:blank";
+  updateEpubControls();
+}
+
+async function toggleEpubLayout() {
+  const doc = state.currentDoc;
+  if (!doc || !docHasEpub(doc)) return;
+  if (state.epubMode) {
+    const chapters = state.epubManifest?.chapters || [];
+    const mappedPage = epubTabletPageForChapter(doc, chapters, state.epubChapterIdx);
+    try {
+      localStorage.setItem(`rmc_epub_layout_${doc.id}`, "pdf");
+    } catch (_) {}
+    stopEpubReader();
+    if (mappedPage !== null) state.currentPageIdx = spreadStart(mappedPage);
+    loadCurrentPage();
+  } else {
+    const pageCount = epubTabletPageCount(doc);
+    const mappedPage = pageCount > 1 ? state.currentPageIdx : null;
+    try {
+      localStorage.setItem(`rmc_epub_layout_${doc.id}`, "reflow");
+    } catch (_) {}
+    try {
+      await startEpubReader(doc, mappedPage);
+    } catch (e) {
+      showToast(`Couldn't open reflowable EPUB: ${e.message}`, "error");
+    }
+  }
+}
+
+if (el.btnEpubFontDown) el.btnEpubFontDown.addEventListener("click", () => setEpubFontScale(state.epubFontScale - 0.1));
+if (el.btnEpubFontUp) el.btnEpubFontUp.addEventListener("click", () => setEpubFontScale(state.epubFontScale + 0.1));
+if (el.btnEpubLayoutToggle) el.btnEpubLayoutToggle.addEventListener("click", toggleEpubLayout);
+
+if (el.readerEpubFrame) {
+  el.readerEpubFrame.addEventListener("load", () => {
+    if (!state.epubMode) return;
+    applyEpubStyles();
+    try {
+      const fdoc = el.readerEpubFrame.contentDocument;
+      if (!fdoc) return;
+      if (epubPendingFragment) {
+        const frag = epubPendingFragment;
+        epubPendingFragment = "";
+        const target = fdoc.getElementById(frag) || fdoc.querySelector(`[name="${CSS.escape(frag)}"]`);
+        if (target) target.scrollIntoView({ block: "start" });
+      }
+      fdoc.addEventListener("click", (ev) => {
+        const link = ev.target?.closest?.("a[data-epub-path]");
+        if (!link) return;
+        const targetPath = link.getAttribute("data-epub-path") || "";
+        const targetFrag = link.getAttribute("data-epub-fragment") || "";
+        const chapters = state.epubManifest?.chapters || [];
+        const idx = chapters.findIndex((c) => c.path === targetPath);
+        if (idx >= 0) {
+          ev.preventDefault();
+          loadEpubChapter(idx, targetFrag);
+        }
+      });
+      fdoc.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowLeft" || ev.key === "[") {
+          ev.preventDefault();
+          stepPage(-1);
+        } else if (ev.key === "ArrowRight" || ev.key === "]") {
+          ev.preventDefault();
+          stepPage(1);
+        } else if (ev.key === "-" || ev.key === "_") {
+          ev.preventDefault();
+          setEpubFontScale(state.epubFontScale - 0.1);
+        } else if (ev.key === "=" || ev.key === "+") {
+          ev.preventDefault();
+          setEpubFontScale(state.epubFontScale + 0.1);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          closeReader();
+        }
+      });
+    } catch (_) {}
+  });
+}
+// --- End Reflowable EPUB Reader ---
 
 // --- Page navigation (single page or two-page spread) ---
 // Every page turn (buttons, keys, tap zones, swipe, page jump) goes through goToPage/stepPage.
@@ -3697,6 +4029,9 @@ function stepScreen(side) {
 
 function goToPage(idx) {
   if (!state.currentDoc) return false;
+  if (state.epubMode) {
+    return loadEpubChapter(idx);
+  }
   const target = spreadStart(Math.max(0, Math.min(idx, readerPageCount() - 1)));
   if (target === state.currentPageIdx) return false;
   state.currentPageIdx = target;
@@ -3708,6 +4043,9 @@ function goToPage(idx) {
 }
 
 function stepPage(direction) {
+  if (state.epubMode) {
+    return loadEpubChapter(state.epubChapterIdx + (direction > 0 ? 1 : -1));
+  }
   const shown = spreadPages(spreadStart(state.currentPageIdx));
   return goToPage(direction > 0 ? shown[shown.length - 1] + 1 : shown[0] - 1);
 }
@@ -3799,6 +4137,7 @@ async function openReader(docId, initialPageIdx = null) {
     if (request !== readerRequest) return;
 
     state.currentDoc = doc;
+    stopEpubReader();
     applyPageTurnMode(doc.page_turn_mode ?? localStorage.getItem("rmc_page_turn_mode") ?? "both", false);
     state.pageDarkMode = doc.page_dark_mode ?? true;
     applyFitMode(doc.fit_mode ?? "fit-page");
@@ -3841,6 +4180,20 @@ async function openReader(docId, initialPageIdx = null) {
       if (fromTasks) history.pushState({ fromTasks: true, docId, pageIdx: startingPage }, "", url);
       else history.replaceState({ ...history.state, docId, pageIdx: startingPage }, "", url);
     } catch (_) {}
+
+    const savedLayout = localStorage.getItem(`rmc_epub_layout_${docId}`) || "reflow";
+    if (docHasEpub(doc) && (savedLayout !== "pdf" || !docHasPdf(doc))) {
+      try {
+        await startEpubReader(doc, initialPageIdx);
+        return;
+      } catch (e) {
+        if (!docHasPdf(doc)) {
+          el.readerCanvasWrapper.innerHTML = `<div style="color: var(--danger); padding: 2rem; text-align: center;">Could not open EPUB: ${escapeHtml(e.message)}</div>`;
+          return;
+        }
+      }
+    }
+    updateEpubControls();
     loadCurrentPage();
   } catch (e) {
     console.error("Failed to open document", e);
@@ -3934,6 +4287,7 @@ function closeReader(updateHistory = true) {
   ++readerRequest;
   closeHandwritingModal();
   stopScrollReader();
+  stopEpubReader();
   pageSvgCache.clear();
   if (state.currentDoc) {
     const docId = state.currentDoc.id;
@@ -4088,15 +4442,17 @@ async function loadCurrentPage() {
 // --- Reader Page Jump Controller ---
 function openPageJumpInput() {
   if (!state.currentDoc) return;
-  const pages = (state.currentDoc.pages || []).filter((p) => !p.deleted);
-  const totalPages = Math.max(pages.length, 1);
+  const totalPages = state.epubMode
+    ? Math.max((state.epubManifest?.chapters || []).length, 1)
+    : Math.max((state.currentDoc.pages || []).filter((p) => !p.deleted).length, 1);
+  const currentIdx = state.epubMode ? state.epubChapterIdx : state.currentPageIdx;
 
   if (!el.readerPageDisplay || !el.readerPageJumpForm || !el.readerPageInput) return;
 
   el.readerNav?.classList.add("is-editing");
   el.readerPageDisplay.style.display = "none";
   el.readerPageJumpForm.style.display = "inline-flex";
-  el.readerPageInput.value = String(state.currentPageIdx + 1);
+  el.readerPageInput.value = String(currentIdx + 1);
   el.readerPageInput.max = String(totalPages);
   if (el.readerPageTotalEdit) el.readerPageTotalEdit.textContent = String(totalPages);
 
@@ -4118,7 +4474,7 @@ function closePageJumpInput(applyJump = false) {
   el.readerPageJumpForm.style.display = "none";
   el.readerPageDisplay.style.display = "inline-flex";
   el.readerNav?.classList.remove("is-editing");
-  el.readerPageInput.value = String(state.currentPageIdx + 1);
+  el.readerPageInput.value = String((state.epubMode ? state.epubChapterIdx : state.currentPageIdx) + 1);
 }
 
 if (el.readerPageIndicator) {
@@ -4202,11 +4558,24 @@ function sideItem(page, labelHtml, extraClass = "") {
 function markCurrentChapter() {
   const items = el.sidePanelBody?.querySelectorAll(".side-item[data-toc]") || [];
   let current = null;
-  for (const item of items) {
-    if (Number(item.dataset.page) <= state.currentPageIdx) current = item;
+  if (state.epubMode) {
+    for (const item of items) {
+      if (Number(item.dataset.chapter) === state.epubChapterIdx) {
+        current = item;
+        break;
+      }
+      if (Number(item.dataset.chapter) <= state.epubChapterIdx) current = item;
+    }
+  } else {
+    for (const item of items) {
+      if (Number(item.dataset.page) <= state.currentPageIdx) current = item;
+    }
   }
-  items.forEach((item) => item.classList.toggle("current", item === current));
-  if (current) current.setAttribute("aria-current", "true");
+  items.forEach((item) => {
+    item.classList.toggle("current", item === current);
+    if (item === current) item.setAttribute("aria-current", "true");
+    else item.removeAttribute("aria-current");
+  });
 }
 
 async function renderSidePanel() {
@@ -4235,6 +4604,27 @@ async function renderSidePanel() {
   body.innerHTML = empty("Loading…");
   try {
     if (tab === "toc") {
+      if (state.epubMode && state.epubManifest) {
+        const entries = (state.epubManifest.toc && state.epubManifest.toc.length > 0)
+          ? state.epubManifest.toc
+          : (state.epubManifest.chapters || []).map((c) => ({
+              title: c.title,
+              chapter: c.index,
+              fragment: "",
+              level: 1,
+            }));
+        body.innerHTML = entries.length
+          ? entries
+              .map(
+                (t) =>
+                  `<button class="side-item" data-toc data-chapter="${t.chapter}" data-fragment="${escapeHtml(t.fragment || "")}"><span class="side-item-text" style="padding-left:${((t.level || 1) - 1) * 0.9}rem">${escapeHtml(t.title)}</span><span class="side-item-page">${t.chapter + 1}</span></button>`,
+              )
+              .join("")
+          : empty("This book has no table of contents.");
+        markCurrentChapter();
+        body.querySelector(".side-item.current")?.scrollIntoView({ block: "center" });
+        return;
+      }
       const toc = await loadReadingAid(doc, "toc");
       if (sidePanelTab !== tab || state.currentDoc !== doc) return;
       body.innerHTML = toc.length
@@ -4273,7 +4663,11 @@ el.readerSidePanel?.addEventListener("click", (e) => {
   }
   const item = e.target.closest(".side-item");
   if (item) {
-    goToPage(Number(item.dataset.page));
+    if (state.epubMode && item.dataset.chapter !== undefined) {
+      loadEpubChapter(Number(item.dataset.chapter), item.dataset.fragment || "");
+    } else {
+      goToPage(Number(item.dataset.page));
+    }
     // On narrow screens the panel covers the page, so get out of the way.
     if (window.matchMedia("(max-width: 768px)").matches) toggleSidePanel(false);
   }
@@ -4298,13 +4692,18 @@ if (el.readerScrubber) {
     }
   });
   el.readerScrubber.addEventListener("input", () => {
-    const page = Number(el.readerScrubber.value);
-    const chapter = chapterFor(page - 1);
+    const num = Number(el.readerScrubber.value);
     const bubble = el.readerScrubberBubble;
-    bubble.textContent = chapter ? `Page ${page} · ${chapter}` : `Page ${page}`;
+    if (state.epubMode && state.epubManifest) {
+      const ch = state.epubManifest.chapters[num - 1];
+      bubble.textContent = ch?.title ? `Chapter ${num} · ${ch.title}` : `Chapter ${num}`;
+    } else {
+      const chapter = chapterFor(num - 1);
+      bubble.textContent = chapter ? `Page ${num} · ${chapter}` : `Page ${num}`;
+    }
     bubble.hidden = false;
     const max = Number(el.readerScrubber.max) || 1;
-    let frac = max > 1 ? (page - 1) / (max - 1) : 0;
+    let frac = max > 1 ? (num - 1) / (max - 1) : 0;
     if (el.readerScrubber.dir === "rtl") frac = 1 - frac;
     bubble.style.left = `${frac * 100}%`;
   });
@@ -4354,7 +4753,11 @@ el.btnPageDarkToggle.addEventListener("click", () => {
     saveViewPrefs(state.currentDoc, { page_dark_mode: state.pageDarkMode });
   }
   updatePageDarkToggle();
-  loadCurrentPage();
+  if (state.epubMode) {
+    applyEpubStyles();
+  } else {
+    loadCurrentPage();
+  }
 });
 
 // PDF Export
@@ -4522,6 +4925,8 @@ const readerZoomState = {
   touchStartY: 0,
   swipeDeltaX: 0,
   swipeDeltaY: 0,
+  gestureAxis: null,
+  touchStartScrollTop: 0,
   lastTapTime: 0,
   hasMoved: false,
 };
@@ -4619,7 +5024,7 @@ if (el.readerContent) {
   el.readerContent.addEventListener(
     "touchstart",
     (e) => {
-      if (state.pageTurnMode === "scroll") return;
+      if (state.pageTurnMode === "scroll" || state.epubMode) return;
       if (
         e.target.closest("button") ||
         e.target.closest("input") ||
@@ -4649,6 +5054,8 @@ if (el.readerContent) {
         readerZoomState.touchStartY = e.touches[0].clientY;
         readerZoomState.swipeDeltaX = 0;
         readerZoomState.swipeDeltaY = 0;
+        readerZoomState.gestureAxis = null;
+        readerZoomState.touchStartScrollTop = el.readerContent ? el.readerContent.scrollTop : 0;
 
         if (readerZoomState.scale > 1.05) {
           readerZoomState.isPanning = true;
@@ -4664,7 +5071,7 @@ if (el.readerContent) {
   el.readerContent.addEventListener(
     "touchmove",
     (e) => {
-      if (state.pageTurnMode === "scroll") return;
+      if (state.pageTurnMode === "scroll" || state.epubMode) return;
       if (readerZoomState.isPinching && e.touches.length === 2) {
         if (e.cancelable) e.preventDefault();
         readerZoomState.hasMoved = true;
@@ -4717,8 +5124,15 @@ if (el.readerContent) {
         readerZoomState.swipeDeltaY = dy;
         if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
           readerZoomState.hasMoved = true;
-          // Prevent mobile browser gesture navigation/history back-swipes when swiping horizontally
-          if (Math.abs(dx) > Math.abs(dy) && e.cancelable) {
+          const scrolledVertically = el.readerContent && Math.abs(el.readerContent.scrollTop - readerZoomState.touchStartScrollTop) > 4;
+          if (scrolledVertically) {
+            readerZoomState.gestureAxis = "vertical";
+          } else if (readerZoomState.gestureAxis === null) {
+            // Lock the gesture direction on first clear move (matching Mac SwipePager's 1.5x bias).
+            readerZoomState.gestureAxis = Math.abs(dx) > Math.abs(dy) * 1.5 ? "horizontal" : "vertical";
+          }
+          // Only block browser horizontal gesture navigation once clearly locked horizontal.
+          if (readerZoomState.gestureAxis === "horizontal" && e.cancelable) {
             e.preventDefault();
           }
         }
@@ -4728,7 +5142,7 @@ if (el.readerContent) {
   );
 
   const handleTouchEnd = (e) => {
-    if (state.pageTurnMode === "scroll" || e.target.closest("button, input, textarea, #reader-nav")) return;
+    if (state.pageTurnMode === "scroll" || state.epubMode || e.target.closest("button, input, textarea, #reader-nav")) return;
     if (e.type === "touchcancel") {
       readerZoomState.hasMoved = true;
       readerZoomState.isPinching = false;
@@ -4757,7 +5171,8 @@ if (el.readerContent) {
       const canSwipe = state.pageTurnMode === "swipe" || state.pageTurnMode === "both";
       const absX = Math.abs(readerZoomState.swipeDeltaX);
       const absY = Math.abs(readerZoomState.swipeDeltaY);
-      if (canSwipe && absX > 32 && absX > absY * 1.2) {
+      const scrolledVertically = el.readerContent && Math.abs(el.readerContent.scrollTop - readerZoomState.touchStartScrollTop) > 8;
+      if (canSwipe && !scrolledVertically && readerZoomState.gestureAxis === "horizontal" && absX > 36 && absX > absY * 1.5) {
         readerZoomState.hasMoved = true;
         // Swipe left brings in the page on the right (next, or previous in a right-to-left book)
         stepScreen(readerZoomState.swipeDeltaX < 0 ? 1 : -1);
@@ -5181,7 +5596,19 @@ window.addEventListener("keydown", (e) => {
     } else if (e.key === "d") {
       el.btnPageDarkToggle.click();
     } else if (e.key === "2") {
-      toggleTwoPage();
+      if (!state.epubMode) toggleTwoPage();
+    } else if (state.epubMode && (e.key === "-" || e.key === "_")) {
+      e.preventDefault();
+      setEpubFontScale(state.epubFontScale - 0.1);
+    } else if (state.epubMode && (e.key === "=" || e.key === "+")) {
+      e.preventDefault();
+      setEpubFontScale(state.epubFontScale + 0.1);
+    } else if (state.epubMode && e.key === "[") {
+      e.preventDefault();
+      stepPage(-1);
+    } else if (state.epubMode && e.key === "]") {
+      e.preventDefault();
+      stepPage(1);
     }
   }
 });
@@ -7519,6 +7946,7 @@ if (el.btnBulkImportSubmit) {
     for (let i = 0; i < files.length; i++) {
       formData.append("files", files[i]);
     }
+    formData.append("quality_stop", document.getElementById("bulk-import-quality")?.value || "3");
     formData.append("device", el.bulkImportDevice ? el.bulkImportDevice.value : "none");
     formData.append("parent_id", el.bulkImportFolder ? el.bulkImportFolder.value : "");
 

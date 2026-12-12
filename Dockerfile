@@ -11,6 +11,7 @@ WORKDIR /app
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    libwebp7 \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
