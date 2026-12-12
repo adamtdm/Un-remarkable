@@ -38,6 +38,10 @@ def crc32c(data: bytes) -> str:
 class RMCloudError(Exception):
     """Base error for reMarkable cloud operations."""
 
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class RMCloudAuthError(RMCloudError):
     """Authentication or token rejection error."""
@@ -112,17 +116,26 @@ class RMCloudClient:
 
             # Handle rate limiting or server errors
             if resp.status_code in (429, 500, 502, 503, 504) and attempt <= retries:
+                wait = backoff
+                retry_after = resp.headers.get("Retry-After")
+                if retry_after:
+                    try:
+                        parsed_wait = float(retry_after)
+                        if parsed_wait > 0:
+                            wait = min(max(parsed_wait, 1.0), 30.0)
+                    except ValueError:
+                        pass
                 logger.warning(
                     "Cloud request %s %s returned status %d. Backing off %.1fs (attempt %d/%d)...",
                     method,
                     url,
                     resp.status_code,
-                    backoff,
+                    wait,
                     attempt,
                     retries,
                 )
-                await asyncio.sleep(backoff)
-                backoff *= 2.0
+                await asyncio.sleep(wait)
+                backoff = min(backoff * 2.0, 16.0)
                 continue
 
             return resp
@@ -245,3 +258,18 @@ class RMCloudClient:
             raise RMCloudError(f"Failed to upload document {filename} ({resp.status_code}): {resp.text}")
 
         return resp.json()
+
+    async def convert_handwriting(self, payload: dict[str, Any]) -> bytes:
+        """Convert handwritten strokes to text via reMarkable's cloud service (MyScript JIIX)."""
+        url = f"{self.settings.rm_sync_host}/convert/v1/handwriting"
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/vnd.myscript.jiix",
+        }
+        resp = await self._request("POST", url, headers=headers, json=payload)
+        if not 200 <= resp.status_code < 300:
+            raise RMCloudError(
+                f"reMarkable handwriting conversion failed (HTTP {resp.status_code}).",
+                status_code=resp.status_code,
+            )
+        return resp.content

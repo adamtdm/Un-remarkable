@@ -57,11 +57,13 @@ class TaskExtractor:
         blob_store: BlobStore,
         exporter: Exporter,
         vision_provider: VisionProvider | None = None,
+        handwriting_converter: Any = None,
     ) -> None:
         self.db = db
         self.blob_store = blob_store
         self.exporter = exporter
         self.vision_provider = vision_provider
+        self.handwriting_converter = handwriting_converter
         self._scan_lock = asyncio.Lock()
 
     def is_tasks_notebook(self, doc_id: str) -> bool:
@@ -283,16 +285,30 @@ class TaskExtractor:
             with task_role_lock(self.db):
                 return await self._scan_pages(doc_id, page_idxs)
 
+    def _effective_ocr_mode(self) -> tuple[str, str]:
+        """Return `(ocr_mode, language)` for handwritten `*` task scanning."""
+        if self.handwriting_converter is not None:
+            engine, language = self.handwriting_converter.options()
+            if engine == "vision":
+                return ("vision", "") if self.vision_provider else ("", "")
+            return ("remarkable", language) if self.handwriting_converter.available("remarkable") else ("", language)
+
+        from rmcompanion.intelligence.provider import get_effective_vision_config
+
+        conf = get_effective_vision_config(self.db, getattr(self.db, "settings", None))
+        engine = conf.get("handwriting_engine", "remarkable")
+        if engine == "vision" or self.vision_provider:
+            return ("vision", "") if self.vision_provider else ("", "")
+        return ("", "")
+
     async def _scan_pages(self, doc_id: str, page_idxs: list[int] | None) -> list[dict[str, Any]]:
-        from rmcompanion.editor.notebook_editor import (
-            extract_page_typed_text,
-            has_handwriting_strokes,
-        )
+        from rmcompanion.editor.notebook_editor import extract_page_typed_text
+        from rmcompanion.intelligence.handwriting import has_writing_strokes
 
         if not self.db.task_engine_enabled or self.is_tasks_notebook(doc_id) or self.db.is_excluded_from_search(doc_id):
             return []
         doc = self.db.get_document(doc_id)
-        if not doc or doc.get("deleted"):
+        if not doc or doc.get("deleted") or doc.get("parent_id") == "trash":
             return []
         files = {f["file_id"]: f["blob_hash"] for f in doc["files"]}
         typed = {}
@@ -300,6 +316,7 @@ class TaskExtractor:
         saved = []
         key = f"task_page_versions:{doc_id}"
         versions = json.loads(self.db.get_state(key, "{}"))
+        ocr_mode, language = self._effective_ocr_mode()
         active = set()
         for page in doc["pages"]:
             idx, pid = page["page_idx"], page["page_id"]
@@ -307,7 +324,7 @@ class TaskExtractor:
                 continue
             active.add(str(idx))
             digest = files.get(f"{doc_id}/{pid}.rm", "")
-            version = [pid, digest, bool(self.vision_provider)]
+            version = [pid, digest, ocr_mode, language if ocr_mode == "remarkable" else ""]
             if versions.get(str(idx)) == version or (page_idxs is not None and idx not in page_idxs):
                 continue
             if digest and not self.blob_store.has(digest):
@@ -315,9 +332,25 @@ class TaskExtractor:
                 continue
             data = self.blob_store.get(digest) if digest else b""
             typed[idx] = extract_tasks_from_text(extract_page_typed_text(data, include_markers=True), bullet_aware=True)
-            if not has_handwriting_strokes(data):
+            if not has_writing_strokes(data):
                 ink[idx] = []
-            elif self.vision_provider:
+            elif ocr_mode == "remarkable" and self.handwriting_converter is not None:
+                cache_key = f"task_ocr:remarkable:{language}:{doc_id}:{digest}"
+                cached = self.db.get_state(cache_key, "")
+                try:
+                    if cached:
+                        ink[idx] = json.loads(cached)
+                    else:
+                        converted_text = await self.handwriting_converter.read_page(
+                            doc_id, idx, digest, "remarkable", language
+                        )
+                        self.handwriting_converter.index_text(doc_id, idx, digest, converted_text)
+                        ink[idx] = extract_tasks_from_text(converted_text, bullet_aware=False)
+                        self.db.set_state(cache_key, json.dumps(ink[idx]))
+                except Exception as exc:
+                    logger.warning("Handwriting conversion task scan failed for %s p%d: %s", doc_id, idx, exc)
+                    continue
+            elif ocr_mode == "vision" and self.vision_provider:
                 cache_key = f"task_ocr:{doc_id}:{digest}"
                 cached = self.db.get_state(cache_key, "")
                 try:

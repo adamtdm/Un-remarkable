@@ -1,8 +1,9 @@
-"""Background text indexing for typed notes, highlights, and PDF text."""
+"""Background text indexing for typed notes, highlights, handwriting OCR, and PDF text."""
 
 from __future__ import annotations
 
 import io
+import json
 import logging
 
 import pymupdf
@@ -10,6 +11,7 @@ from rmscene import read_tree
 from rmscene import scene_items as si
 from rmscene.text import TextDocument
 
+from rmcompanion.intelligence.handwriting import HandwritingConverter
 from rmcompanion.store.blob_store import BlobStore
 from rmcompanion.store.db import Database
 
@@ -19,9 +21,15 @@ logger = logging.getLogger(__name__)
 class TextIndexer:
     """Extracts searchable text from reMarkable files into SQLite FTS5."""
 
-    def __init__(self, db: Database, blob_store: BlobStore) -> None:
+    def __init__(
+        self,
+        db: Database,
+        blob_store: BlobStore,
+        handwriting_converter: HandwritingConverter | None = None,
+    ) -> None:
         self.db = db
         self.blob_store = blob_store
+        self.handwriting_converter = handwriting_converter
 
     def index_document(self, doc_id: str, doc_hash: str) -> None:
         """Extract and index all available text for a document."""
@@ -63,7 +71,25 @@ class TextIndexer:
             except Exception as e:
                 logger.warning("Failed to extract EPUB text for %s: %s", doc_id, e)
 
-        # 2. Index typed text and notes from .rm files
+        # Rebuild from the current page hashes, including moves and erasures.
+        # This synchronous path never initiates OCR, even during a first sync.
+        if self.handwriting_converter:
+            engine, language = self.handwriting_converter.options()
+            with self.db.connect() as conn:
+                conn.execute("DELETE FROM search_index WHERE doc_id = ? AND source = 'handwriting_ocr'", (doc_id,))
+                for page in pages:
+                    digest = files.get(f"{doc_id}/{page['page_id']}.rm")
+                    if not digest or page["deleted"]:
+                        continue
+                    key = self.handwriting_converter.cache_key(digest, engine, language)
+                    row = conn.execute("SELECT value FROM derived_cache WHERE key = ?", (key,)).fetchone()
+                    if row and (text := json.loads(row["value"])):
+                        conn.execute(
+                            "INSERT INTO search_index VALUES (?, ?, 'handwriting_ocr', ?)",
+                            (doc_id, page["page_idx"], text),
+                        )
+
+        # 3. Index typed text and highlights from .rm files
         for page_entry in pages:
             page_idx = page_entry.get("page_idx", 0)
             page_id = page_entry.get("page_id", "")
@@ -90,3 +116,40 @@ class TextIndexer:
                     self.db.index_content(doc_id, page_idx, "highlight", "\n".join(highlighted))
             except Exception as e:
                 logger.debug("Failed to index .rm text for %s page %d: %s", doc_id, page_idx, e)
+
+    async def index_changed_pages(self, changed_pages: dict[str, list[int]]) -> None:
+        """Sync callback, also used by the one-off CLI sync."""
+        for doc_id, page_idxs in changed_pages.items():
+            try:
+                await self.index_handwriting(doc_id, page_idxs)
+            except Exception as exc:
+                logger.warning("Handwriting search indexing failed for %s: %s", doc_id, exc)
+
+    async def index_handwriting(self, doc_id: str, page_idxs: list[int] | None = None) -> None:
+        """Read changed page versions, or all uncached pages on an explicit rescan."""
+        converter = self.handwriting_converter
+        if not converter:
+            return
+        doc = self.db.get_document(doc_id)
+        if not doc or doc["deleted"] or doc["type"] == "CollectionType" or doc["parent_id"] == "trash":
+            return
+        if self.db.is_excluded_from_search(doc_id):
+            return
+
+        engine, language = converter.options()
+        if not converter.available(engine):
+            return
+        files = {f["file_id"]: f["blob_hash"] for f in doc.get("files", [])}
+        selected = set(page_idxs) if page_idxs is not None else None
+        for page in doc.get("pages", []):
+            idx = page["page_idx"]
+            if page["deleted"] or (selected is not None and idx not in selected):
+                continue
+            digest = files.get(f"{doc_id}/{page['page_id']}.rm", "")
+            if not digest:
+                continue
+            try:
+                text = await converter.read_page(doc_id, idx, digest, engine, language)
+                converter.index_text(doc_id, idx, digest, text)
+            except Exception as exc:
+                logger.warning("Handwriting OCR indexing failed for %s p%d: %s", doc_id, idx, exc)

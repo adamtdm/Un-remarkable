@@ -25,6 +25,7 @@ from rmcompanion.delivery.manager import DeliveryManager
 from rmcompanion.demo import DemoManager
 from rmcompanion.editor.notebook_editor import NotebookEditor
 from rmcompanion.index.text_indexer import TextIndexer
+from rmcompanion.intelligence.handwriting import HandwritingConverter
 from rmcompanion.intelligence.provider import get_vision_provider
 from rmcompanion.intelligence.task_extractor import TaskExtractor
 from rmcompanion.mcp.server import create_mcp_server
@@ -37,6 +38,7 @@ from rmcompanion.tasks.sync_service import TaskSyncService
 from rmcompanion.web.api import get_router
 from rmcompanion.web.auth import ApiTokenAuthMiddleware, get_auth_router
 from rmcompanion.web.library_routes import get_library_router
+from rmcompanion.web.handwriting_routes import get_handwriting_router
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +75,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     blob_store = BlobStore(settings=app_settings)
     auth = AuthManager(settings=app_settings)
     client = RMCloudClient(auth=auth, settings=app_settings)
-    text_indexer = TextIndexer(db=db, blob_store=blob_store)
+    exporter = Exporter(db=db, blob_store=blob_store, settings=app_settings)
 
     sync_engine = SyncEngine(
         client=client,
@@ -81,10 +83,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         blob_store=blob_store,
         auth=auth,
         settings=app_settings,
-        on_doc_indexed=text_indexer.index_document,
+        exporter=exporter,
     )
 
-    exporter = Exporter(db=db, blob_store=blob_store, settings=app_settings)
+    handwriting_converter = HandwritingConverter(
+        db=db,
+        blob_store=blob_store,
+        client=client,
+        exporter=exporter,
+        settings=app_settings,
+        demo_mode_fn=lambda: sync_engine.demo_mode,
+    )
+    text_indexer = TextIndexer(db, blob_store, handwriting_converter)
+    sync_engine.on_doc_indexed = text_indexer.index_document
     converter_engine = ConverterEngine(
         db=db, blob_store=blob_store, settings=app_settings, sync_engine=sync_engine
     )
@@ -95,6 +106,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         blob_store=blob_store,
         exporter=exporter,
         vision_provider=vision_provider,
+        handwriting_converter=handwriting_converter,
     )
 
     notebook_editor = NotebookEditor(
@@ -120,10 +132,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     sync_engine.task_sync_service = task_sync_service
 
-    async def consolidate_tasks(changed_pages: dict[str, list[int]]) -> None:
-        """After a sync, process changed pages: detect cross-outs on synced task notebooks,
-        extract * tasks on normal notebooks, deliver to external providers, and refresh tablet notebooks.
-        """
+    async def handle_changed_pages(changed_pages: dict[str, list[int]]) -> None:
+        """After a sync, index handwriting on changed pages and run task consolidation."""
+        await text_indexer.index_changed_pages(changed_pages)
+
         with task_role_lock(db):
             if not db.task_engine_enabled:
                 return
@@ -137,7 +149,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await task_sync_service.push_pending_handwritten_tasks()
             await task_sync_service.rebuild_task_notebooks()
 
-    sync_engine.on_pages_changed = consolidate_tasks
+    sync_engine.on_pages_changed = handle_changed_pages
 
     demo_manager = DemoManager(
         db=db,
@@ -158,6 +170,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         task_extractor=task_extractor,
         notebook_editor=notebook_editor,
         task_sync_service=task_sync_service,
+        handwriting_converter=handwriting_converter,
         settings=app_settings,
     )
 
@@ -192,6 +205,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.exporter = exporter
     app.state.converter_engine = converter_engine
     app.state.text_indexer = text_indexer
+    app.state.handwriting_converter = handwriting_converter
     app.state.task_extractor = task_extractor
     app.state.notebook_editor = notebook_editor
     app.state.delivery_manager = delivery_manager
@@ -230,6 +244,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(api_router)
     app.include_router(get_auth_router(security_db))
     app.include_router(get_library_router(sync_engine, notebook_editor))
+    app.include_router(get_handwriting_router(handwriting_converter))
 
     # Mount MCP endpoint
     app.mount("/mcp", mcp_asgi)

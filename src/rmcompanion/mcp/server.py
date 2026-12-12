@@ -9,8 +9,10 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.utilities.types import Image
 
 from rmcompanion import __version__
+from rmcompanion.cloud.client import RMCloudClient
 from rmcompanion.config import Settings, get_settings
 from rmcompanion.editor.notebook_editor import NotebookEditor
+from rmcompanion.intelligence.handwriting import HandwritingConverter
 from rmcompanion.intelligence.task_extractor import TaskExtractor
 from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
@@ -29,6 +31,7 @@ def create_mcp_server(
     task_extractor: TaskExtractor | None = None,
     notebook_editor: NotebookEditor | None = None,
     task_sync_service: Any = None,
+    handwriting_converter: HandwritingConverter | None = None,
     settings: Settings | None = None,
 ) -> MCPServer:
     """Create and configure MCPServer instance with all reMarkable tools."""
@@ -40,6 +43,10 @@ def create_mcp_server(
         db=app_db,
         blob_store=app_blobs,
         task_extractor=task_extractor,
+    )
+    app_handwriting = handwriting_converter or HandwritingConverter(
+        app_db, app_blobs, getattr(sync_engine, "client", None) or RMCloudClient(settings=app_settings),
+        app_exporter, app_settings, demo_mode_fn=lambda: bool(getattr(sync_engine, "demo_mode", False)),
     )
 
     # Write tools are async so cloud pushes can be scheduled on the running event loop.
@@ -171,6 +178,40 @@ def create_mcp_server(
             "text": combined,
             "sections": text_sections,
         }
+
+    @server.tool(
+        name="convert_handwriting",
+        description="Convert handwriting on a notebook page or an entire notebook to text.",
+    )
+    async def convert_handwriting(
+        doc_id: str,
+        page_idx: int = 0,
+        all_pages: bool = False,
+        language: str = "",
+    ) -> dict[str, Any]:
+        """Convert handwritten strokes on a notebook page or entire notebook to text.
+
+        Args:
+            doc_id: UUID of the document.
+            page_idx: 0-based page index (ignored when all_pages is True).
+            all_pages: When True, convert every non-deleted page in the notebook.
+            language: Optional language code such as en_US, en_GB, de_DE (default: the app's setting).
+        """
+        if app_db.is_excluded_from_search(doc_id):
+            raise ValueError(f"Document with ID {doc_id} is excluded from AI access")
+
+        doc = app_db.get_document(doc_id)
+        if not doc or doc.get("deleted"):
+            raise ValueError(f"Document with ID {doc_id} was not found")
+
+        pages, engine = await app_handwriting.convert_document(
+            doc_id, None if all_pages else page_idx, language=language,
+        )
+        result = {"doc_id": doc_id, "name": doc["visible_name"], "engine": engine}
+        if all_pages:
+            parts = [f"## Page {p['page_idx'] + 1}\n{p['text']}" for p in pages if p["text"]]
+            return {**result, "pages": pages, "text": "\n\n".join(parts)}
+        return {**result, **pages[0]}
 
     @server.tool(
         name="get_page_image",

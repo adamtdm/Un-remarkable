@@ -440,6 +440,7 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
         </button>
         <button id="btn-reader-type-toggle" class="btn btn-sm btn-primary" title="Open distraction-free typed text editor">⌨ Type</button>
+        <button id="btn-reader-convert-text" class="btn btn-sm" title="Convert handwritten notes to text" style="display: none;">Convert to text</button>
         <button id="btn-fit-toggle" class="btn" title="Toggle Fit Mode">Fit Width</button>
         <button id="btn-two-page-toggle" class="btn" title="Show one or two pages side by side, remembered per book (2)" aria-pressed="false">1 Page</button>
         <button id="btn-page-dark-toggle" class="btn" title="Toggle Inverted Dark Mode for Document">Dark: On</button>
@@ -1082,6 +1083,39 @@
           <div>
             <h2 class="settings-section-title">AI Vision OCR & Transcription</h2>
             <p class="settings-section-desc">Configure a multimodal vision model to recognize handwriting, extract action items marked with <code>*</code> or checkboxes, and index notebook pages for full-text search.</p>
+          </div>
+        </div>
+
+        <div class="settings-form-grid" style="margin-bottom: 1.25rem;">
+          <div class="form-group">
+            <label for="settings-handwriting-engine"><strong>Handwriting engine:</strong></label>
+            <select id="settings-handwriting-engine" class="modal-input">
+              <option value="remarkable">reMarkable (default, no key)</option>
+              <option value="vision">Vision AI</option>
+            </select>
+            <span class="form-hint" id="settings-handwriting-engine-hint">Uses reMarkable's built-in "Convert to text" cloud service for search indexing, handwritten <code>*</code> tasks, and reader conversion — no AI API key needed.</span>
+          </div>
+
+          <div id="settings-handwriting-language-group" class="form-group">
+            <label for="settings-handwriting-language"><strong>Handwriting language:</strong></label>
+            <select id="settings-handwriting-language" class="modal-input">
+              <option value="en_US">English (US)</option>
+              <option value="en_GB">English (UK)</option>
+              <option value="de_DE">German</option>
+              <option value="fr_FR">French</option>
+              <option value="es_ES">Spanish</option>
+              <option value="it_IT">Italian</option>
+              <option value="nl_NL">Dutch</option>
+              <option value="sv_SE">Swedish</option>
+              <option value="nb_NO">Norwegian</option>
+              <option value="da_DK">Danish</option>
+              <option value="fi_FI">Finnish</option>
+              <option value="pt_PT">Portuguese</option>
+              <option value="pl_PL">Polish</option>
+              <option value="ja_JP">Japanese</option>
+              <option value="zh_CN">Chinese (Simplified)</option>
+            </select>
+            <span class="form-hint">Language used by reMarkable's handwriting recognition service.</span>
           </div>
         </div>
 
@@ -2261,6 +2295,15 @@
 </select><button type="submit" class="btn">Apply to this file</button>
 <p class="form-hint">Reading preferences are remembered for this file.</p></form>
       <div class="bottom-sheet-actions">
+        <button id="tray-reader-convert-text" class="tray-action-btn" style="display: none;">
+          <span class="tray-btn-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+          </span>
+          <div class="tray-btn-text">
+            <strong>Convert to text</strong>
+            <span>Convert handwriting on this page or whole notebook</span>
+          </div>
+        </button>
         <button id="tray-reader-fullscreen" class="tray-action-btn">
           <span class="tray-btn-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
@@ -2488,6 +2531,58 @@
           <button type="submit" id="btn-api-token-submit" class="btn btn-primary">Unlock</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Handwriting to Text Modal -->
+  <div id="handwriting-modal" class="modal-backdrop" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="handwriting-modal-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 id="handwriting-modal-title" style="margin: 0; font-size: 1.15rem;">Convert handwriting to text</h2>
+          <p id="handwriting-modal-subtitle" class="form-hint" style="margin: 0.2rem 0 0 0;"></p>
+        </div>
+        <button id="btn-handwriting-close" class="btn btn-icon" aria-label="Close">✕</button>
+      </div>
+
+      <div class="handwriting-toolbar">
+        <div class="handwriting-scope-group" role="group" aria-label="Conversion scope">
+          <button type="button" id="btn-hw-scope-page" class="handwriting-scope-btn active" aria-pressed="true">This page</button>
+          <button type="button" id="btn-hw-scope-all" class="handwriting-scope-btn" aria-pressed="false">Whole notebook</button>
+        </div>
+        <select id="handwriting-language-select" class="modal-input handwriting-lang-select" aria-label="Handwriting language">
+          <option value="en_US">English (US)</option>
+          <option value="en_GB">English (UK)</option>
+          <option value="de_DE">German</option>
+          <option value="fr_FR">French</option>
+          <option value="es_ES">Spanish</option>
+          <option value="it_IT">Italian</option>
+          <option value="nl_NL">Dutch</option>
+          <option value="sv_SE">Swedish</option>
+          <option value="nb_NO">Norwegian</option>
+          <option value="da_DK">Danish</option>
+          <option value="fi_FI">Finnish</option>
+          <option value="pt_PT">Portuguese</option>
+          <option value="pl_PL">Polish</option>
+          <option value="ja_JP">Japanese</option>
+          <option value="zh_CN">Chinese (Simplified)</option>
+        </select>
+      </div>
+
+      <div id="handwriting-status" class="handwriting-status"></div>
+      <div id="handwriting-error" class="handwriting-error" style="display: none;"></div>
+
+      <textarea id="handwriting-result-text" class="modal-textarea handwriting-result-textarea" rows="12" placeholder="No handwriting found."></textarea>
+
+      <p class="form-hint" style="margin: 0.5rem 0 0 0;">You can edit the converted text before copying or saving it as a new typed notebook.</p>
+
+      <div class="modal-actions handwriting-modal-actions">
+        <button type="button" id="btn-handwriting-copy" class="btn" disabled>Copy</button>
+        <div style="display: flex; gap: 0.5rem; margin-left: auto;">
+          <button type="button" id="btn-handwriting-cancel" class="btn">Close</button>
+          <button type="button" id="btn-handwriting-save" class="btn btn-primary" disabled>Save as typed notebook</button>
+        </div>
+      </div>
     </div>
   </div>
 
