@@ -2928,14 +2928,14 @@ async function uploadExternalFiles(fileList, targetFolderId, targetFolderName) {
   if (!fileList || fileList.length === 0) return;
   const files = Array.from(fileList);
 
-  const allowedExts = [".pdf", ".epub", ".cbz", ".jpg", ".jpeg", ".png", ".webp", ".md", ".markdown", ".txt"];
+  const allowedExts = [".pdf", ".epub", ".cbz", ".jpg", ".jpeg", ".png", ".webp", ".doc", ".docx", ".odt", ".rtf", ".ppt", ".pptx", ".odp", ".xls", ".xlsx", ".ods", ".md", ".markdown", ".txt"];
   const validFiles = files.filter((f) => {
     const lower = f.name.toLowerCase();
     return allowedExts.some((ext) => lower.endsWith(ext));
   });
 
   if (validFiles.length === 0) {
-    showToast("Unsupported file type. Drop PDF, EPUB, CBZ, JPG, PNG, WebP, Markdown or TXT files.", "error");
+    showToast("Unsupported file type. Drop PDF, EPUB, CBZ, Word, PowerPoint, Excel, JPG, PNG, WebP, Markdown or TXT files.", "error");
     return;
   }
 

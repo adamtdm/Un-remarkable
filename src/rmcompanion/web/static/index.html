@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="apple-touch-icon" href="/icon.svg?v=news2-20261103d">
   <link rel="icon" type="image/svg+xml" href="/icon.svg?v=news2-20261103d">
-  <link rel="stylesheet" href="/style.css?v=20261212-companion-v1">
+  <link rel="stylesheet" href="/style.css?v=20261212-office">
   <script>
     if (/^\/tasks\/?$/.test(location.pathname)) document.documentElement.dataset.view = "tasks";
     // Apply saved Theme, Experimental Mac UI (Column Rules), and Accent Colour immediately before first paint to prevent flicker
@@ -650,7 +650,7 @@
       </div>
 
       <p class="modal-desc">
-        Tuned specifically for reMarkable devices (Paper Pro, RM2, RM1). Converts bulky PDFs, fixed-layout EPUBs, CBZ comics, and JPG, PNG or WebP images into single-layer, fast-rendering PDFs with instant page turns.
+        Tuned specifically for reMarkable devices (Paper Pro, RM2, RM1). Converts bulky PDFs, fixed-layout EPUBs, CBZ comics, and JPG, PNG or WebP images into single-layer, fast-rendering PDFs with instant page turns. Word, PowerPoint, Excel and OpenDocument files become text PDFs that stay sharp and searchable.
       </p>
 
       <div class="converter-source-section">
@@ -659,7 +659,7 @@
           <input type="text" id="converter-doc-name" class="modal-input" readonly placeholder="Select a document or upload a file">
           <input type="hidden" id="converter-doc-id">
           <button id="btn-converter-upload-trigger" class="btn">Choose External File...</button>
-          <input type="file" id="converter-file-input" style="display: none;" accept=".pdf,.epub,.cbz,.jpg,.jpeg,.png,.webp">
+          <input type="file" id="converter-file-input" style="display: none;" accept=".pdf,.epub,.cbz,.jpg,.jpeg,.png,.webp,.doc,.docx,.odt,.rtf,.ppt,.pptx,.odp,.xls,.xlsx,.ods">
         </div>
       </div>
 
@@ -2506,7 +2506,7 @@
 
         <div class="form-group" style="margin-bottom: 1rem;">
           <label style="font-size: 0.85rem; font-weight: 500; display: block; margin-bottom: 0.35rem;">Select Files (PDF, EPUB, CBZ, JPG, PNG, WebP, MD, TXT):</label>
-          <input type="file" id="bulk-import-files" multiple accept=".pdf,.epub,.cbz,.jpg,.jpeg,.png,.webp,.md,.markdown,.txt" class="modal-input" style="width: 100%; box-sizing: border-box; padding: 0.5rem;">
+          <input type="file" id="bulk-import-files" multiple accept=".pdf,.epub,.cbz,.jpg,.jpeg,.png,.webp,.doc,.docx,.odt,.rtf,.ppt,.pptx,.odp,.xls,.xlsx,.ods,.md,.markdown,.txt" class="modal-input" style="width: 100%; box-sizing: border-box; padding: 0.5rem;">
           <div id="bulk-import-file-count" style="font-size: 0.78rem; color: var(--text-muted); margin-top: 0.25rem;">0 files selected</div>
         </div>
 
@@ -2677,6 +2677,6 @@
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="/app.js?v=20261212-companion-v1"></script>
+  <script src="/app.js?v=20261212-office"></script>
 </body>
 </html>

@@ -9,11 +9,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install system dependencies
+# Install system dependencies. LibreOffice (headless) converts Word/PowerPoint/Excel/OpenDocument
+# to PDF; Carlito/Caladea/Liberation are metric-compatible stand-ins for Calibri/Cambria/Arial/Times.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libwebp7 \
     curl \
     ca-certificates \
+    libreoffice-writer-nogui \
+    libreoffice-impress-nogui \
+    libreoffice-calc-nogui \
+    fonts-liberation \
+    fonts-crosextra-carlito \
+    fonts-crosextra-caladea \
+    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python packages

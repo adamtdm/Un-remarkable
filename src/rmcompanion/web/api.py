@@ -41,6 +41,7 @@ from rmcompanion.converter.engine import (
     QUALITY_PROFILES,
     ConverterEngine,
 )
+from rmcompanion.converter.office import OFFICE_TYPES, office_to_pdf
 from rmcompanion.delivery.manager import DeliveryManager
 from rmcompanion.delivery.models import DeliverySettings
 from rmcompanion.delivery.rss_directory import (
@@ -1789,7 +1790,7 @@ def get_router(
         parent_id: str = Form(""),
         quality_stop: int = Form(3),
     ) -> dict[str, Any]:
-        """Bulk import documents (PDF, EPUB, Markdown, Text) with optional device optimization and cloud sync."""
+        """Bulk import documents (PDF, EPUB, Office, Markdown, Text) with optional device optimization and cloud sync."""
         imported: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
 
@@ -1804,6 +1805,9 @@ def get_router(
                     continue
 
                 cloud_upload = (not sync_engine.demo_mode) and sync_engine.auth.tokens.is_authenticated
+
+                if ext in OFFICE_TYPES:
+                    content, ext = await asyncio.to_thread(office_to_pdf, content, ext), "pdf"
 
                 # Images always need a PDF wrapper, including drag-and-drop ("none").
                 optimize = ext in IMAGE_TYPES or (device in DEVICE_SPECS and ext in {"pdf", "epub", "cbz"})

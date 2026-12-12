@@ -22,6 +22,7 @@ from typing import Any
 import pymupdf
 
 from rmcompanion.config import Settings, get_settings
+from rmcompanion.converter.office import OFFICE_TYPES, office_to_pdf
 from rmcompanion.store.blob_store import BlobStore
 from rmcompanion.store.db import Database
 
@@ -177,6 +178,19 @@ class ConverterEngine:
         source = input_source if input_source is not None else input_bytes
         if source is None:
             raise ValueError("No input source provided")
+
+        if input_type.lower() in OFFICE_TYPES:
+            # Office files become a text PDF; rasterising would lose crisp, searchable text.
+            data = source.read_bytes() if isinstance(source, Path) else source
+            if progress_cb:
+                progress_cb(0, 1, "Converting with LibreOffice")
+            pdf_bytes = office_to_pdf(data, input_type)
+            if progress_cb:
+                progress_cb(1, 1, "Converted")
+            if out_path:
+                out_path.write_bytes(pdf_bytes)
+                return b""
+            return pdf_bytes
 
         profile = QUALITY_PROFILES.get(quality_stop, QUALITY_PROFILES[3])
         out_pdf = pymupdf.open()
@@ -351,7 +365,7 @@ class ConverterEngine:
     ) -> str:
         """Start asynchronous conversion of an uploaded file."""
         ext = Path(filename).suffix.lstrip(".").lower()
-        if ext not in IMAGE_TYPES | {"pdf", "epub", "cbz"}:
+        if ext not in IMAGE_TYPES | OFFICE_TYPES | {"pdf", "epub", "cbz"}:
             raise ValueError(f"Unsupported format: .{ext}")
 
         return self._launch_job(
@@ -389,7 +403,8 @@ class ConverterEngine:
                     logger.debug("Failed to delete evicted job file %s: %s", oldest_id, e)
 
         job_id = str(uuid.uuid4())
-        out_filename = f"{Path(source_name).stem}_optimized.pdf"
+        is_office = input_type.lower() in OFFICE_TYPES
+        out_filename = f"{Path(source_name).stem}{'' if is_office else '_optimized'}.pdf"
         out_path = self.output_dir / f"{job_id}.pdf"
 
         job_info: dict[str, Any] = {
@@ -454,7 +469,7 @@ class ConverterEngine:
                 if self.sync_engine:
                     try:
                         clean_stem = Path(source_name).stem
-                        dest_name = f"{clean_stem} (Optimized)"
+                        dest_name = clean_stem if is_office else f"{clean_stem} (Optimized)"
                         await self.sync_engine.push_document(
                             file_bytes=out_path.read_bytes(),
                             filename=dest_name,
