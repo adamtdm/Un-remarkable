@@ -1,0 +1,67 @@
+{
+  "version": 1,
+  "note": "Shared by every Un-remarkable converter. Source of truth: container converter/engine.py.",
+  "devices": {
+    "paper_pro": {
+      "name": "reMarkable Paper Pro (2160×1620, Color Canvas)",
+      "max_w": 1620,
+      "max_h": 2160,
+      "grayscale": false
+    },
+    "paper_pro_move": {
+      "name": "reMarkable Paper Pro - Move / Landscape (1620×2160)",
+      "max_w": 2160,
+      "max_h": 1620,
+      "grayscale": false
+    },
+    "rm2": {
+      "name": "reMarkable 2 (1872×1404, Monochrome Canvas)",
+      "max_w": 1404,
+      "max_h": 1872,
+      "grayscale": true
+    },
+    "rm1": {
+      "name": "reMarkable 1 (1872×1404, Monochrome Canvas)",
+      "max_w": 1404,
+      "max_h": 1872,
+      "grayscale": true
+    }
+  },
+  "stops": [
+    {
+      "stop": 1,
+      "name": "Smallest",
+      "max_width": 1200,
+      "max_height": 1600,
+      "jpeg_quality": 65
+    },
+    {
+      "stop": 2,
+      "name": "Compact",
+      "max_width": 1440,
+      "max_height": 1920,
+      "jpeg_quality": 72
+    },
+    {
+      "stop": 3,
+      "name": "Balanced",
+      "max_width": 1620,
+      "max_height": 2160,
+      "jpeg_quality": 82
+    },
+    {
+      "stop": 4,
+      "name": "Sharp",
+      "max_width": 1920,
+      "max_height": 2560,
+      "jpeg_quality": 88
+    },
+    {
+      "stop": 5,
+      "name": "Best",
+      "max_width": 2250,
+      "max_height": 3000,
+      "jpeg_quality": 92
+    }
+  ]
+}
