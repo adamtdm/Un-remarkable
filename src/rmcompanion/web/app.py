@@ -5,10 +5,12 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections.abc import AsyncIterator
+from copy import copy
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse, Response
@@ -33,6 +35,8 @@ from rmcompanion.sync.engine import SyncEngine
 from rmcompanion.task_role import task_role_lock
 from rmcompanion.tasks.sync_service import TaskSyncService
 from rmcompanion.web.api import get_router
+from rmcompanion.web.auth import ApiTokenAuthMiddleware, get_auth_router
+from rmcompanion.web.library_routes import get_library_router
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +68,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app_settings = settings or get_settings()
 
     db = Database(settings=app_settings)
+    # Demo Mode switches db.db_path. Access control always belongs to the real installation.
+    security_db = copy(db)
     blob_store = BlobStore(settings=app_settings)
     auth = AuthManager(settings=app_settings)
     client = RMCloudClient(auth=auth, settings=app_settings)
@@ -195,6 +201,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # No CORS middleware on purpose: the UI is same-origin, and allowing other origins
     # would let any website you visit read and delete your library.
     app.add_middleware(CrossSiteWriteGuard)
+    app.add_middleware(ApiTokenAuthMiddleware, db=security_db)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # Clients display detail directly. Never echo submitted data (especially tokens).
+        error = exc.errors()[0]
+        field = ".".join(str(part) for part in error["loc"][1:])
+        detail = f"{field}: {error['msg']}" if field else error["msg"]
+        return JSONResponse({"detail": detail}, status_code=422)
 
     # Mount REST API
     api_router = get_router(
@@ -213,6 +228,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         demo_manager=demo_manager,
     )
     app.include_router(api_router)
+    app.include_router(get_auth_router(security_db))
+    app.include_router(get_library_router(sync_engine, notebook_editor))
 
     # Mount MCP endpoint
     app.mount("/mcp", mcp_asgi)

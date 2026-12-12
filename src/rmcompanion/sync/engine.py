@@ -512,6 +512,11 @@ class SyncEngine:
                 logger.warning("Failed to create remote folder %s on cloud: %s", name, e)
                 return False
 
+    async def update_remote_metadata(self, doc_id: str, updates: dict[str, Any]) -> bool:
+        """Merge fields into the latest cloud metadata, preserving concurrent tablet edits."""
+        result = await self._patch_remote_metadata({doc_id: updates})
+        return bool(result["moved"] or result["unchanged"])
+
     async def move_remote_document(self, doc_id: str, new_parent_id: str = "") -> bool:
         """Update parent ID for a document or folder on reMarkable Cloud and broadcast."""
         result = await self.move_remote_documents([(doc_id, new_parent_id)])
@@ -524,15 +529,11 @@ class SyncEngine:
         ``.metadata`` and ``.docSchema`` blobs with bounded concurrency, then commits
         a single updated root index so bulk moves never collide on root generation.
         """
-        if self.demo_mode or not self.auth.tokens.is_authenticated or not moves:
-            return {"moved": [], "unchanged": [], "skipped": [], "failed": []}
+        return await self._patch_remote_metadata({doc_id: {"parent": parent or ""} for doc_id, parent in moves if doc_id})
 
-        # Deduplicate while preserving last requested destination per doc_id
-        deduped: dict[str, str] = {}
-        for doc_id, new_parent_id in moves:
-            if doc_id:
-                deduped[doc_id] = new_parent_id or ""
-        if not deduped:
+    async def _patch_remote_metadata(self, changes: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """Commit metadata changes together, retaining the batch move result format."""
+        if self.demo_mode or not self.auth.tokens.is_authenticated or not changes:
             return {"moved": [], "unchanged": [], "skipped": [], "failed": []}
 
         moved_ids: list[str] = []
@@ -549,10 +550,10 @@ class SyncEngine:
                 semaphore = asyncio.Semaphore(max(1, self.settings.max_concurrent_downloads))
                 updated_entries_by_id: dict[str, Entry] = {}
 
-                async def _update_one(doc_id: str, new_parent_id: str) -> None:
+                async def _update_one(doc_id: str, updates: dict[str, Any]) -> None:
                     doc_entry = entries_by_id.get(doc_id)
                     if not doc_entry:
-                        logger.debug("Document %s not found in cloud root; skipping remote move", doc_id)
+                        logger.debug("Document %s not found in cloud root; skipping metadata update", doc_id)
                         skipped_ids.append(doc_id)
                         return
 
@@ -566,11 +567,11 @@ class SyncEngine:
 
                             raw_meta = await self.client.get_blob(meta_entry.hash, meta_entry.doc_id)
                             meta_dict = json.loads(raw_meta.decode("utf-8"))
-                            if (meta_dict.get("parent") or "") == new_parent_id:
+                            if all(meta_dict.get(key) == value for key, value in updates.items()):
                                 unchanged_ids.append(doc_id)
                                 return
 
-                            meta_dict["parent"] = new_parent_id
+                            meta_dict.update(updates)
                             meta_dict["lastModified"] = str(int(time.time() * 1000))
                             new_meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
                             new_meta_hash = hashlib.sha256(new_meta_bytes).hexdigest()
@@ -614,10 +615,10 @@ class SyncEngine:
                             )
                             moved_ids.append(doc_id)
                         except Exception as item_err:
-                            logger.warning("Failed to prepare remote move for %s: %s", doc_id, item_err)
+                            logger.warning("Failed to prepare metadata update for %s: %s", doc_id, item_err)
                             failed_ids.append(doc_id)
 
-                await asyncio.gather(*(_update_one(did, pid) for did, pid in deduped.items()))
+                await asyncio.gather(*(_update_one(did, pid) for did, pid in changes.items()))
 
                 if not updated_entries_by_id:
                     return {"moved": moved_ids, "unchanged": unchanged_ids, "skipped": skipped_ids, "failed": failed_ids}
@@ -637,15 +638,15 @@ class SyncEngine:
 
                 await self.client.update_root(new_root_hash, gen, broadcast=True)
                 self.trigger()
-                logger.info("Moved %d document(s) on reMarkable Cloud in one root commit", len(moved_ids))
+                logger.info("Updated metadata for %d document(s) on reMarkable Cloud in one root commit", len(moved_ids))
                 return {"moved": moved_ids, "unchanged": unchanged_ids, "skipped": skipped_ids, "failed": failed_ids}
             except Exception as e:
-                logger.warning("Failed to move %d remote document(s) on cloud: %s", len(deduped), e)
-                return {"moved": [], "unchanged": unchanged_ids, "skipped": skipped_ids, "failed": list(deduped.keys())}
+                logger.warning("Failed to update metadata for %d remote document(s): %s", len(changes), e)
+                return {"moved": [], "unchanged": unchanged_ids, "skipped": skipped_ids, "failed": list(changes)}
 
     async def delete_remote_document(self, doc_id: str) -> bool:
-        """Remove document or folder from reMarkable Cloud root index and broadcast."""
-        return await self.delete_remote_documents([doc_id])
+        """Move the top-level item to tablet Trash, keeping its descendants intact."""
+        return await self.move_remote_document(doc_id, "trash")
 
     async def delete_remote_documents(self, doc_ids: list[str]) -> bool:
         """Remove one or more documents/folders from reMarkable Cloud root index in one commit."""

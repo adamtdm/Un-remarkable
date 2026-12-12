@@ -202,7 +202,7 @@ def create_mcp_server(
                 """
                 SELECT id, visible_name, type, file_type, last_modified, updated_at
                 FROM documents
-                WHERE deleted = 0
+                WHERE deleted = 0 AND id NOT IN trashed_documents
                 ORDER BY updated_at DESC, last_modified DESC
                 LIMIT ?
                 """,
@@ -429,11 +429,7 @@ def create_mcp_server(
         """
         res = app_editor.delete_document(doc_id=doc_id)
         if sync_engine:
-            deleted_ids = res.get("deleted_ids") or [doc_id]
-            if len(deleted_ids) > 1 and hasattr(sync_engine, "delete_remote_documents"):
-                sync_engine.spawn(sync_engine.delete_remote_documents(deleted_ids))
-            else:
-                sync_engine.spawn(sync_engine.delete_remote_document(doc_id))
+            sync_engine.spawn(sync_engine.delete_remote_document(doc_id))
         return res
 
     return server

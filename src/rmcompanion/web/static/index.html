@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="apple-touch-icon" href="/icon.svg?v=news2-20261103d">
   <link rel="icon" type="image/svg+xml" href="/icon.svg?v=news2-20261103d">
-  <link rel="stylesheet" href="/style.css?v=20261209-audit-fixes">
+  <link rel="stylesheet" href="/style.css?v=20261212-auth-library">
   <script>
     if (/^\/tasks\/?$/.test(location.pathname)) document.documentElement.dataset.view = "tasks";
     // Apply saved Theme, Experimental Mac UI (Column Rules), and Accent Colour immediately before first paint to prevent flicker
@@ -279,11 +279,13 @@
           <div class="toolbar-right">
             <div class="filter-tabs">
               <button class="filter-tab active" data-type="">All</button>
+              <button class="filter-tab" data-type="favourites">Favourites</button>
               <button class="filter-tab" data-type="folder">Folders</button>
               <button class="filter-tab" data-type="notebook">Notebooks</button>
               <button class="filter-tab" data-type="pdf">PDFs</button>
               <button class="filter-tab" data-type="epub">EPUBs</button>
               <button class="filter-tab" data-type="excluded">Excluded</button>
+              <button class="filter-tab" data-type="trash">Trash</button>
             </div>
 
             <div class="toolbar-controls">
@@ -339,6 +341,11 @@
         <section id="continue-shelf" class="continue-shelf" hidden aria-labelledby="continue-shelf-title">
           <h2 id="continue-shelf-title" class="shelf-title">Continue Reading</h2>
           <div id="continue-shelf-row" class="shelf-row"></div>
+        </section>
+
+        <section id="favourites-shelf" class="continue-shelf favourites-shelf" hidden aria-labelledby="favourites-shelf-title">
+          <h2 id="favourites-shelf-title" class="shelf-title">Favourites</h2>
+          <div id="favourites-shelf-row" class="shelf-row"></div>
         </section>
 
         <div id="doc-grid" class="doc-grid">
@@ -861,6 +868,10 @@
         <a href="#settings-system" class="settings-nav-pill">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 21h5v-5"></path></svg>
           <span>System & Diagnostics</span>
+        </a>
+        <a href="#settings-security" class="settings-nav-pill">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+          <span>Security</span>
         </a>
         <a href="#settings-demo" class="settings-nav-pill">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6"></path><path d="M10 3v6.5L4.5 19a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 9.5V3"></path><path d="M8.5 14h7"></path></svg>
@@ -1843,7 +1854,42 @@
         </div>
       </section>
 
-      <!-- Section 7: Demo Mode & Test Data -->
+      <!-- Section 7: Security & API Token -->
+      <section id="settings-security" class="settings-card">
+        <div class="settings-card-header">
+          <div class="settings-card-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+          </div>
+          <div>
+            <h2 class="settings-section-title">Security</h2>
+            <p class="settings-section-desc">Optionally require an API token for the web UI, REST API, and HTTP MCP endpoint. Leave unset for open local access.</p>
+          </div>
+        </div>
+
+        <div class="security-token-panel">
+          <div class="security-status-row">
+            <div>
+              <strong style="font-size: 0.95rem;">API Token Authentication</strong>
+              <p id="security-token-status" class="form-hint" style="margin: 0.25rem 0 0 0;">Checking security configuration...</p>
+            </div>
+            <div class="security-token-actions">
+              <button type="button" id="btn-security-generate-token" class="btn btn-primary btn-sm">Generate Token</button>
+              <button type="button" id="btn-security-clear-token" class="btn btn-sm" style="display: none; color: var(--danger);">Clear Token</button>
+            </div>
+          </div>
+
+          <div id="security-token-reveal" class="security-token-reveal" style="display: none;">
+            <p class="security-token-warning">Copy this token now — it is only shown once.</p>
+            <div class="security-token-copy-row">
+              <code id="security-token-value" class="security-token-code"></code>
+              <button type="button" id="btn-security-copy-token" class="btn btn-sm">Copy</button>
+              <button type="button" id="btn-security-dismiss-token" class="btn btn-sm">Done</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 8: Demo Mode & Test Data -->
       <section id="settings-demo" class="settings-card">
         <div class="settings-card-header">
           <div class="settings-card-icon">
@@ -1982,6 +2028,30 @@
         <div class="modal-actions move-dialog-actions">
           <button type="button" id="btn-new-folder-cancel" class="btn">Cancel</button>
           <button type="submit" id="btn-new-folder-submit" class="btn btn-primary">Create Folder</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Rename Document / Folder Modal (Native <dialog>) -->
+  <dialog id="rename-doc-modal" class="move-dialog" closedby="any" aria-labelledby="rename-modal-title">
+    <div class="modal modal-md move-dialog-card">
+      <div class="modal-header">
+        <div class="move-dialog-heading">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+          <h1 id="rename-modal-title">Rename Item</h1>
+        </div>
+        <button type="button" id="btn-rename-doc-close" class="btn btn-icon" aria-label="Close">✕</button>
+      </div>
+      <form id="form-rename-doc" class="new-folder-form" aria-labelledby="rename-modal-title">
+        <div class="new-folder-field">
+          <label for="input-rename-doc-name">Name <span aria-hidden="true">*</span></label>
+          <input type="text" id="input-rename-doc-name" name="name" class="modal-input" placeholder="Enter new name" required enterkeyhint="done" autocomplete="off">
+        </div>
+        <p id="rename-doc-error" class="move-modal-warning" role="alert" hidden></p>
+        <div class="modal-actions move-dialog-actions">
+          <button type="button" id="btn-rename-doc-cancel" class="btn">Cancel</button>
+          <button type="submit" id="btn-rename-doc-submit" class="btn btn-primary">Save Name</button>
         </div>
       </form>
     </div>
@@ -2127,6 +2197,36 @@
           <div class="tray-btn-text">
             <strong>Select Multiple</strong>
             <span>Pick several items to move together</span>
+          </div>
+        </button>
+
+        <button id="tray-btn-favourite" class="tray-action-btn">
+          <span class="tray-btn-icon" id="tray-icon-favourite">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>
+          </span>
+          <div class="tray-btn-text">
+            <strong id="tray-label-favourite">Add to Favourites</strong>
+            <span id="tray-desc-favourite">Pin to Favourites in your library and on tablet</span>
+          </div>
+        </button>
+
+        <button id="tray-btn-rename" class="tray-action-btn">
+          <span class="tray-btn-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+          </span>
+          <div class="tray-btn-text">
+            <strong>Rename</strong>
+            <span>Change the title in your library and on tablet</span>
+          </div>
+        </button>
+
+        <button id="tray-btn-restore" class="tray-action-btn" style="display: none;">
+          <span class="tray-btn-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>
+          </span>
+          <div class="tray-btn-text">
+            <strong>Restore from Trash</strong>
+            <span>Move back to its previous folder</span>
           </div>
         </button>
 
@@ -2369,9 +2469,31 @@
     </div>
   </div>
 
+  <!-- API Token Prompt Modal (shown on 401) -->
+  <div id="api-token-modal" class="modal-backdrop" style="display: none;" role="dialog" aria-modal="true" aria-labelledby="api-token-modal-title">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h2 id="api-token-modal-title" style="display: flex; align-items: center; gap: 0.5rem;">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+          <span>API Token Required</span>
+        </h2>
+      </div>
+      <form id="api-token-form" class="modal-body-content">
+        <p class="modal-hint" style="margin-bottom: 0.75rem;">
+          Enter the companion API token to sign in.
+        </p>
+        <input type="password" id="api-token-input" class="modal-input" placeholder="Paste API token" autocomplete="current-password" required style="width: 100%; box-sizing: border-box;">
+        <div id="api-token-error" style="display: none; color: var(--danger); font-size: 0.82rem; margin-top: 0.5rem;"></div>
+        <div class="modal-actions" style="display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1rem;">
+          <button type="submit" id="btn-api-token-submit" class="btn btn-primary">Unlock</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="/app.js?v=20261209-audit-fixes"></script>
+  <script src="/app.js?v=20261212-auth-library"></script>
 </body>
 </html>

@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8099
     log_level: str = "INFO"
+    api_token: str = Field(default="", repr=False)
 
     # Background sync settings
     sync_interval_seconds: int = 120

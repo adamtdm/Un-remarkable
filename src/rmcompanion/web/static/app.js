@@ -1,5 +1,87 @@
 // reMarkable Companion Web UI Client
 
+// --- Global 401 API Token Prompt & Retry ---
+if (typeof window !== "undefined" && typeof window.fetch === "function") {
+  const _nativeFetch = window.fetch.bind(window);
+  let _apiTokenPromptPromise = null;
+
+  function requestApiTokenSession() {
+    if (_apiTokenPromptPromise) return _apiTokenPromptPromise;
+    _apiTokenPromptPromise = new Promise((resolve) => {
+      const modal = document.getElementById("api-token-modal");
+      const form = document.getElementById("api-token-form");
+      const input = document.getElementById("api-token-input");
+      const errEl = document.getElementById("api-token-error");
+      const submitBtn = document.getElementById("btn-api-token-submit");
+      if (!modal || !form || !input) {
+        _apiTokenPromptPromise = null;
+        resolve(false);
+        return;
+      }
+      input.value = "";
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.style.display = "none";
+      }
+      modal.style.display = "flex";
+      setTimeout(() => input.focus(), 30);
+
+      async function onSubmit(e) {
+        e.preventDefault();
+        const token = input.value.trim();
+        if (!token) return;
+        if (submitBtn) submitBtn.disabled = true;
+        if (errEl) {
+          errEl.textContent = "";
+          errEl.style.display = "none";
+        }
+        try {
+          const res = await _nativeFetch("/api/auth/session", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token }),
+          });
+          if (res.ok) {
+            form.removeEventListener("submit", onSubmit);
+            modal.style.display = "none";
+            input.value = "";
+            _apiTokenPromptPromise = null;
+            resolve(true);
+            if (typeof fetchStatus === "function") fetchStatus();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (errEl) {
+            errEl.textContent = data.detail || "Invalid token";
+            errEl.style.display = "block";
+          }
+          input.select();
+        } catch (_) {
+          if (errEl) {
+            errEl.textContent = "Could not reach server";
+            errEl.style.display = "block";
+          }
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      }
+
+      form.addEventListener("submit", onSubmit);
+    });
+    return _apiTokenPromptPromise;
+  }
+
+  window.fetch = async function wrappedFetch(input, init) {
+    const res = await _nativeFetch(input, init);
+    if (res.status !== 401) return res;
+    const urlStr = typeof input === "string" ? input : (input && input.url ? input.url : String(input));
+    if (urlStr.includes("/api/auth/session")) return res;
+    const unlocked = await requestApiTokenSession();
+    if (!unlocked) return res;
+    return _nativeFetch(input, init);
+  };
+}
+
 const state = {
   currentFolder: "",
   folderPath: [{ id: "", name: "Home" }],
@@ -80,6 +162,10 @@ const ICONS = {
   theme: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"></path></svg>`,
   grid: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>`,
   list: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>`,
+  star: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>`,
+  starFilled: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>`,
+  rename: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>`,
+  restore: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>`,
 };
 
 // --- Sleek Scandinavian Toast Notification System ---
@@ -442,8 +528,32 @@ const el = {
   trayBtnNewSubfolder: document.getElementById("tray-btn-new-subfolder"),
   trayBtnMove: document.getElementById("tray-btn-move"),
   trayBtnSelect: document.getElementById("tray-btn-select"),
+  trayBtnFavourite: document.getElementById("tray-btn-favourite"),
+  trayIconFavourite: document.getElementById("tray-icon-favourite"),
+  trayLabelFavourite: document.getElementById("tray-label-favourite"),
+  trayDescFavourite: document.getElementById("tray-desc-favourite"),
+  trayBtnRename: document.getElementById("tray-btn-rename"),
+  trayBtnRestore: document.getElementById("tray-btn-restore"),
   trayBtnDelete: document.getElementById("tray-btn-delete"),
   trayBtnCancel: document.getElementById("tray-btn-cancel"),
+
+  // Rename modal & Security settings elements
+  renameDocModal: document.getElementById("rename-doc-modal"),
+  renameModalTitle: document.getElementById("rename-modal-title"),
+  btnRenameDocClose: document.getElementById("btn-rename-doc-close"),
+  btnRenameDocCancel: document.getElementById("btn-rename-doc-cancel"),
+  btnRenameDocSubmit: document.getElementById("btn-rename-doc-submit"),
+  formRenameDoc: document.getElementById("form-rename-doc"),
+  inputRenameDocName: document.getElementById("input-rename-doc-name"),
+  renameDocError: document.getElementById("rename-doc-error"),
+
+  securityTokenStatus: document.getElementById("security-token-status"),
+  btnSecurityGenerateToken: document.getElementById("btn-security-generate-token"),
+  btnSecurityClearToken: document.getElementById("btn-security-clear-token"),
+  securityTokenReveal: document.getElementById("security-token-reveal"),
+  securityTokenValue: document.getElementById("security-token-value"),
+  btnSecurityCopyToken: document.getElementById("btn-security-copy-token"),
+  btnSecurityDismissToken: document.getElementById("btn-security-dismiss-token"),
 
   // Folder management & bulk selection elements
   newFolderModal: document.getElementById("new-folder-modal"),
@@ -1052,6 +1162,10 @@ async function navigateToFolder(folderId, pathIndex = null) {
   if (state.currentFolder !== folderId) {
     exitSelectionMode(false);
   }
+  if (state.currentFilter === "favourites" || state.currentFilter === "trash") {
+    state.currentFilter = "";
+    el.filterTabs.forEach((t) => t.classList.toggle("active", (t.getAttribute("data-type") || "") === ""));
+  }
   state.currentFolder = folderId;
   if (pathIndex !== null) {
     state.folderPath = state.folderPath.slice(0, pathIndex + 1);
@@ -1176,9 +1290,16 @@ if (el.btnViewList) el.btnViewList.addEventListener("click", () => setViewMode("
 async function fetchDocuments() {
   try {
     const url = new URL("/api/documents", window.location.origin);
-    url.searchParams.set("parent_id", state.currentFolder);
-    if (state.currentFilter && state.currentFilter !== "excluded") {
-      url.searchParams.set("file_type", state.currentFilter);
+    if (state.currentFilter === "trash") {
+      url.searchParams.set("parent_id", "trash");
+    } else if (state.currentFilter === "favourites") {
+      url.searchParams.set("pinned", "true");
+      url.searchParams.set("all", "true");
+    } else {
+      url.searchParams.set("parent_id", state.currentFolder);
+      if (state.currentFilter && state.currentFilter !== "excluded") {
+        url.searchParams.set("file_type", state.currentFilter);
+      }
     }
 
     const res = await fetch(url);
@@ -1207,7 +1328,7 @@ async function fetchDocuments() {
       }
 
       // Always keep the Tasks notebook pinned to the top of notebooks on the main page
-      if (state.currentFolder === "") {
+      if (state.currentFolder === "" && state.currentFilter !== "trash") {
         const isTasksA = (a.visible_name || "").trim().toLowerCase() === "tasks";
         const isTasksB = (b.visible_name || "").trim().toLowerCase() === "tasks";
         if (isTasksA !== isTasksB) {
@@ -1233,6 +1354,7 @@ async function fetchDocuments() {
     state.currentRenderedDocs = docs;
     renderDocumentGrid(docs);
     renderContinueShelf();
+    renderFavouritesShelf();
     if (typeof renderMacWorkspace === "function") renderMacWorkspace();
   } catch (e) {
     console.error("Failed to load documents", e);
@@ -1278,6 +1400,52 @@ document.getElementById("continue-shelf-row")?.addEventListener("click", (e) => 
   if (card) openReader(card.dataset.docId);
 });
 
+// "Favourites": pinned documents and folders across the library, shown on Home when any exist.
+async function renderFavouritesShelf() {
+  const shelf = document.getElementById("favourites-shelf");
+  const row = document.getElementById("favourites-shelf-row");
+  if (!shelf || !row) return;
+  const onHome = state.currentFolder === "" && (!state.currentFilter || state.currentFilter === "all") && !el.searchInput?.value.trim();
+  if (!onHome) {
+    shelf.hidden = true;
+    return;
+  }
+  let favs = [];
+  try {
+    const res = await fetch("/api/documents?pinned=true&all=true");
+    if (res.ok) favs = await res.json();
+  } catch (_) {}
+  shelf.hidden = favs.length === 0;
+  const isDark = state.appTheme === "dark";
+  row.innerHTML = favs
+    .slice(0, 12)
+    .map((d) => {
+      const isFolder = d.type === "CollectionType";
+      const thumbHtml = isFolder
+        ? `<span class="shelf-thumb shelf-thumb-folder">${ICONS.folder}</span>`
+        : `<span class="shelf-thumb"><img data-doc-id="${escapeHtml(d.id)}" data-doc-hash="${escapeHtml(d.doc_hash || "")}" loading="lazy" alt=""
+          src="/api/documents/${encodeURIComponent(d.id)}/thumbnail?h=${encodeURIComponent(d.doc_hash || "")}&dark=${isDark}&v=5"></span>`;
+      const meta = isFolder ? "Folder" : `${d.page_count || 0} ${(d.page_count || 0) === 1 ? "page" : "pages"}`;
+      return `<button class="shelf-card" data-doc-id="${escapeHtml(d.id)}" data-doc-type="${escapeHtml(d.type || "")}" data-doc-name="${escapeHtml(d.visible_name || "")}" title="${escapeHtml(d.visible_name)}">
+        ${thumbHtml}
+        <span class="shelf-name">${escapeHtml(d.visible_name)}</span>
+        <span class="shelf-meta">${meta}</span>
+      </button>`;
+    })
+    .join("");
+}
+
+document.getElementById("favourites-shelf-row")?.addEventListener("click", (e) => {
+  const card = e.target.closest(".shelf-card");
+  if (!card) return;
+  if (card.dataset.docType === "CollectionType") {
+    state.folderPath = [{ id: "", name: "Home" }, { id: card.dataset.docId, name: card.dataset.docName || "Folder" }];
+    navigateToFolder(card.dataset.docId);
+  } else {
+    openReader(card.dataset.docId);
+  }
+});
+
 function renderDocumentGrid(docs) {
   if (!el.docGrid) return;
   el.docGrid.innerHTML = "";
@@ -1290,10 +1458,20 @@ function renderDocumentGrid(docs) {
   }
 
   if (docs.length === 0) {
+    const emptyTitle = state.currentFilter === "trash"
+      ? "Trash is empty"
+      : state.currentFilter === "favourites"
+        ? "No favourites yet"
+        : "No documents in this view";
+    const emptyDesc = state.currentFilter === "trash"
+      ? "Deleted documents and folders appear here and can be restored."
+      : state.currentFilter === "favourites"
+        ? "Star any document or folder from its menu to pin it here."
+        : "Items synced from your reMarkable tablet will appear here.";
     el.docGrid.innerHTML = `
       <div style="grid-column: 1/-1; text-align: center; padding: 4rem 1rem; color: var(--text-muted);">
-        <p style="font-size: 1.1rem; margin-bottom: 0.5rem;">No documents in this view</p>
-        <p style="font-size: 0.85rem;">Items synced from your reMarkable tablet will appear here.</p>
+        <p style="font-size: 1.1rem; margin-bottom: 0.5rem;">${emptyTitle}</p>
+        <p style="font-size: 0.85rem;">${emptyDesc}</p>
       </div>
     `;
     updateSelectionUI();
@@ -1305,22 +1483,42 @@ function renderDocumentGrid(docs) {
   docs.forEach((doc) => {
     const isFolder = doc.type === "CollectionType";
     const isExcluded = Boolean(doc.exclude_from_search || doc.effective_exclude);
+    const isTrashed = state.currentFilter === "trash" || doc.parent_id === "trash" || Boolean(doc.deleted);
+    const isPinned = Boolean(doc.pinned);
     const isSelected = state.selectedDocIds.has(doc.id);
     const badgeText = isFolder ? "Folder" : (doc.file_type || "Note").toUpperCase();
     const pageText = isFolder ? "" : `${doc.page_count} ${doc.page_count === 1 ? 'page' : 'pages'}`;
     const weightSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7a3 3 0 0 1 6 0"></path><path d="M6 10h12l1.5 10a2 2 0 0 1-2 2H6.5a2 2 0 0 1-2-2L6 10z"></path><line x1="12" y1="13" x2="12" y2="16"></line><circle cx="12" cy="18.5" r="0.75" fill="currentColor"></circle></svg>`;
-    const optimizeBadge = doc.needs_optimization ? `<span class="doc-badge doc-badge-optimize" title="Heavy file (>30MB or >150 pages). Optimize for reMarkable.">${weightSvg}</span>` : "";
+    const optimizeBadge = doc.needs_optimization && !isTrashed ? `<span class="doc-badge doc-badge-optimize" title="Heavy file (>30MB or >150 pages). Optimize for reMarkable.">${weightSvg}</span>` : "";
+    const favBadge = isPinned && !isTrashed ? `<span class="doc-fav-indicator" title="Favourite" aria-label="Favourite">${ICONS.starFilled}</span>` : "";
+    const restoreBtnHtml = isTrashed ? `<button type="button" class="btn btn-sm btn-restore-inline">${ICONS.restore}<span>Restore</span></button>` : "";
 
     const element = document.createElement("div");
     element.dataset.docId = doc.id;
 
-    const selectControlHtml = `
+    const selectControlHtml = isTrashed ? "" : `
       <label class="doc-select-hit" title="Select ${escapeHtml(doc.visible_name)}">
         <input type="checkbox" class="doc-select-checkbox" ${isSelected ? "checked" : ""} aria-label="Select ${escapeHtml(doc.visible_name)}">
       </label>
     `;
 
-    const menuHtml = `
+    const menuHtml = isTrashed
+      ? `
+      <div class="card-menu-wrapper">
+        <button class="btn-card-menu" title="Options" aria-label="Options">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="1.5"></circle>
+            <circle cx="12" cy="5" r="1.5"></circle>
+            <circle cx="12" cy="19" r="1.5"></circle>
+          </svg>
+        </button>
+        <div class="card-menu-dropdown" style="display: none;">
+          <button class="menu-item menu-item-restore">${ICONS.restore}<span>Restore from Trash</span></button>
+          <button class="menu-item menu-item-copy-id">${ICONS.copy}<span>Copy ID</span></button>
+        </div>
+      </div>
+      `
+      : `
       <div class="card-menu-wrapper">
         <button class="btn-card-menu" title="Options" aria-label="Options">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1339,6 +1537,11 @@ function renderDocumentGrid(docs) {
             <span>${isFolder ? 'Open Folder' : 'Open & Read'}</span>
           </button>
           ${!isFolder ? `<a href="/?read=${doc.id}" target="_blank" rel="noopener" class="menu-item menu-item-read-tab" style="text-decoration: none; color: inherit;">${ICONS.readTab}<span>Read in New Tab</span></a>` : ""}
+          <button class="menu-item menu-item-favourite">
+            ${isPinned ? ICONS.starFilled : ICONS.star}
+            <span>${isPinned ? 'Remove from Favourites' : 'Add to Favourites'}</span>
+          </button>
+          <button class="menu-item menu-item-rename">${ICONS.rename}<span>Rename...</span></button>
           ${isFolder ? `<button class="menu-item menu-item-new-subfolder">${ICONS.folder}<span>New Subfolder...</span></button>` : ""}
           <button class="menu-item menu-item-move">${ICONS.move}<span>Move to Folder...</span></button>
           <button class="menu-item menu-item-select">${ICONS.check}<span>Select Multiple...</span></button>
@@ -1371,13 +1574,14 @@ function renderDocumentGrid(docs) {
         ${selectControlHtml}
         <div class="doc-list-icon">${listIcon}</div>
         <div class="doc-list-title-col">
-          <div class="doc-list-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)}</div>
+          <div class="doc-list-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)} ${favBadge}</div>
         </div>
         <div class="doc-list-meta-col">
           <span class="doc-badge">${badgeText}</span>
           ${optimizeBadge}
           <span>${pageText}</span>
           <span class="doc-list-date">${formatModifiedDate(doc.last_modified)}</span>
+          ${restoreBtnHtml}
           ${menuHtml}
         </div>
       `;
@@ -1389,7 +1593,8 @@ function renderDocumentGrid(docs) {
           <svg class="folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
           </svg>
-          <div class="doc-card-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)}</div>
+          <div class="doc-card-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)} ${favBadge}</div>
+          ${restoreBtnHtml}
           ${menuHtml}
         `;
       } else {
@@ -1401,6 +1606,7 @@ function renderDocumentGrid(docs) {
           <div class="doc-card-body">
             <div class="card-header-row">
               <div class="doc-card-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)}</div>
+              ${favBadge}
               ${menuHtml}
             </div>
             <div class="doc-card-meta">
@@ -1408,6 +1614,7 @@ function renderDocumentGrid(docs) {
               ${optimizeBadge}
               <span>${pageText}</span>
             </div>
+            ${restoreBtnHtml}
           </div>
         `;
       }
@@ -1511,7 +1718,11 @@ function renderDocumentGrid(docs) {
 
     // Click on item body toggles selection in Selection Mode, otherwise opens folder / document
     element.addEventListener("click", (e) => {
-      if (e.target.closest(".card-menu-wrapper") || e.target.closest(".doc-select-hit")) return;
+      if (e.target.closest(".card-menu-wrapper") || e.target.closest(".doc-select-hit") || e.target.closest(".btn-restore-inline")) return;
+      if (isTrashed) {
+        if (window.innerWidth <= 768) openMobileActionTray(doc);
+        return;
+      }
       if (state.selectionMode) {
         e.preventDefault();
         toggleDocSelection(doc.id, { shiftKey: e.shiftKey });
@@ -1650,6 +1861,41 @@ function renderDocumentGrid(docs) {
       });
     }
 
+    const mFav = element.querySelector(".menu-item-favourite");
+    if (mFav) {
+      mFav.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuDropdown.style.display = "none";
+        toggleFavouriteDocument(doc);
+      });
+    }
+
+    const mRename = element.querySelector(".menu-item-rename");
+    if (mRename) {
+      mRename.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuDropdown.style.display = "none";
+        openRenameDocModal(doc);
+      });
+    }
+
+    const mRestore = element.querySelector(".menu-item-restore");
+    if (mRestore) {
+      mRestore.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuDropdown.style.display = "none";
+        restoreDocument(doc);
+      });
+    }
+
+    const btnRestoreInline = element.querySelector(".btn-restore-inline");
+    if (btnRestoreInline) {
+      btnRestoreInline.addEventListener("click", (e) => {
+        e.stopPropagation();
+        restoreDocument(doc);
+      });
+    }
+
     const mDelete = element.querySelector(".menu-item-delete");
     if (mDelete) {
       mDelete.addEventListener("click", (e) => {
@@ -1691,6 +1937,8 @@ function openMobileActionTray(doc) {
 
   const isFolder = doc.type === "CollectionType";
   const isExcluded = doc.exclude_from_search || doc.effective_exclude;
+  const isTrashed = state.currentFilter === "trash" || doc.parent_id === "trash" || Boolean(doc.deleted);
+  const isPinned = Boolean(doc.pinned);
   const pageCount = doc.page_count || 0;
 
   if (isFolder) {
@@ -1704,15 +1952,16 @@ function openMobileActionTray(doc) {
   }
 
   el.trayDocTitle.textContent = doc.visible_name;
-  const statusStr = isExcluded ? "Excluded from Search" : "Indexed";
-  el.trayDocMeta.textContent = isFolder 
-    ? `Folder • ${statusStr}` 
+  const statusStr = isTrashed ? "In Trash" : (isExcluded ? "Excluded from Search" : "Indexed");
+  el.trayDocMeta.textContent = isFolder
+    ? `Folder • ${statusStr}`
     : `${doc.file_type === "notebook" ? "Notebook" : (doc.file_type || "Document").toUpperCase()} • ${pageCount} ${pageCount === 1 ? "page" : "pages"} • ${statusStr}`;
 
+  if (el.trayBtnOpen) el.trayBtnOpen.style.display = isTrashed ? "none" : "flex";
   el.trayLabelOpen.textContent = isFolder ? "Open Folder" : "Open & Read";
 
   if (el.trayBtnReadTab) {
-    if (isFolder) {
+    if (isFolder || isTrashed) {
       el.trayBtnReadTab.style.display = "none";
     } else {
       el.trayBtnReadTab.style.display = "flex";
@@ -1722,19 +1971,35 @@ function openMobileActionTray(doc) {
   }
 
   if (el.trayBtnType) {
-    el.trayBtnType.style.display = !isFolder && (doc.file_type === "notebook" || !doc.file_type) ? "flex" : "none";
+    el.trayBtnType.style.display = !isTrashed && !isFolder && (doc.file_type === "notebook" || !doc.file_type) ? "flex" : "none";
   }
 
   if (el.trayBtnOptimize) {
-    el.trayBtnOptimize.style.display = !isFolder ? "flex" : "none";
+    el.trayBtnOptimize.style.display = !isTrashed && !isFolder ? "flex" : "none";
   }
 
   if (el.trayBtnNewSubfolder) {
-    el.trayBtnNewSubfolder.style.display = isFolder ? "flex" : "none";
+    el.trayBtnNewSubfolder.style.display = !isTrashed && isFolder ? "flex" : "none";
+  }
+
+  if (el.trayBtnMove) el.trayBtnMove.style.display = isTrashed ? "none" : "flex";
+  if (el.trayBtnSelect) el.trayBtnSelect.style.display = isTrashed ? "none" : "flex";
+  if (el.trayBtnDelete) el.trayBtnDelete.style.display = isTrashed ? "none" : "flex";
+  if (el.trayBtnRestore) el.trayBtnRestore.style.display = isTrashed ? "flex" : "none";
+
+  if (el.trayBtnFavourite) {
+    el.trayBtnFavourite.style.display = isTrashed ? "none" : "flex";
+    if (el.trayIconFavourite) el.trayIconFavourite.innerHTML = isPinned ? ICONS.starFilled : ICONS.star;
+    if (el.trayLabelFavourite) el.trayLabelFavourite.textContent = isPinned ? "Remove from Favourites" : "Add to Favourites";
+    if (el.trayDescFavourite) el.trayDescFavourite.textContent = isPinned ? "Unpin from Favourites in your library and on tablet" : "Pin to Favourites in your library and on tablet";
+  }
+
+  if (el.trayBtnRename) {
+    el.trayBtnRename.style.display = isTrashed ? "none" : "flex";
   }
 
   if (el.trayBtnExport) {
-    el.trayBtnExport.style.display = "flex";
+    el.trayBtnExport.style.display = isTrashed ? "none" : "flex";
     const exportLabel = el.trayBtnExport.querySelector(".tray-btn-text strong");
     const exportDesc = el.trayBtnExport.querySelector(".tray-btn-text span");
     if (exportLabel && exportDesc) {
@@ -1749,6 +2014,7 @@ function openMobileActionTray(doc) {
   }
 
   if (el.trayBtnExclude) {
+    el.trayBtnExclude.style.display = isTrashed ? "none" : "flex";
     if (isExcluded) {
       el.trayIconExclude.innerHTML = ICONS.check;
       el.trayLabelExclude.textContent = "Include in Search & Tasks";
@@ -1874,6 +2140,33 @@ if (el.trayBtnSelect) {
     const doc = selectedMobileDoc;
     closeMobileActionTray();
     enterSelectionMode(doc.id);
+  });
+}
+
+if (el.trayBtnFavourite) {
+  el.trayBtnFavourite.addEventListener("click", () => {
+    if (!selectedMobileDoc) return;
+    const doc = selectedMobileDoc;
+    closeMobileActionTray();
+    toggleFavouriteDocument(doc);
+  });
+}
+
+if (el.trayBtnRename) {
+  el.trayBtnRename.addEventListener("click", () => {
+    if (!selectedMobileDoc) return;
+    const doc = selectedMobileDoc;
+    closeMobileActionTray();
+    openRenameDocModal(doc);
+  });
+}
+
+if (el.trayBtnRestore) {
+  el.trayBtnRestore.addEventListener("click", () => {
+    if (!selectedMobileDoc) return;
+    const doc = selectedMobileDoc;
+    closeMobileActionTray();
+    restoreDocument(doc);
   });
 }
 
@@ -2893,12 +3186,138 @@ if (el.formNewFolder) {
   });
 }
 
-// Confirmation and Document Deletion
+// --- Rename, Favourite, Delete (Trash) & Restore ---
+let renameTargetDoc = null;
+
+function openRenameDocModal(doc) {
+  if (!el.renameDocModal || !el.inputRenameDocName) return;
+  renameTargetDoc = doc;
+  const isFolder = doc.type === "CollectionType";
+  if (el.renameModalTitle) {
+    el.renameModalTitle.textContent = isFolder ? "Rename Folder" : "Rename Document";
+  }
+  el.inputRenameDocName.value = doc.visible_name || "";
+  if (el.renameDocError) {
+    el.renameDocError.textContent = "";
+    el.renameDocError.hidden = true;
+  }
+  if (typeof el.renameDocModal.showModal === "function") {
+    if (!el.renameDocModal.open) el.renameDocModal.showModal();
+  } else {
+    el.renameDocModal.setAttribute("open", "");
+  }
+  setTimeout(() => {
+    el.inputRenameDocName.focus();
+    el.inputRenameDocName.select();
+  }, 20);
+}
+
+function closeRenameDocModal() {
+  if (!el.renameDocModal) return;
+  if (typeof el.renameDocModal.close === "function" && el.renameDocModal.open) {
+    el.renameDocModal.close();
+  } else {
+    el.renameDocModal.removeAttribute("open");
+  }
+  renameTargetDoc = null;
+}
+
+if (el.btnRenameDocClose) el.btnRenameDocClose.addEventListener("click", closeRenameDocModal);
+if (el.btnRenameDocCancel) el.btnRenameDocCancel.addEventListener("click", closeRenameDocModal);
+
+if (el.formRenameDoc) {
+  el.formRenameDoc.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!renameTargetDoc) return;
+    const newName = (el.inputRenameDocName?.value || "").trim();
+    if (!newName) {
+      if (el.renameDocError) {
+        el.renameDocError.textContent = "Name cannot be empty.";
+        el.renameDocError.hidden = false;
+      }
+      return;
+    }
+    if (el.btnRenameDocSubmit) el.btnRenameDocSubmit.disabled = true;
+    try {
+      const res = await fetch(`/api/documents/${encodeURIComponent(renameTargetDoc.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: newName }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (el.renameDocError) {
+          el.renameDocError.textContent = err.detail || "Failed to rename item.";
+          el.renameDocError.hidden = false;
+        }
+        return;
+      }
+      closeRenameDocModal();
+      state.allDocs = [];
+      showToast(`Renamed to "${newName}"`, "success");
+      await fetchDocuments();
+    } catch (err) {
+      console.error("Failed to rename item", err);
+      if (el.renameDocError) {
+        el.renameDocError.textContent = "Network error while renaming.";
+        el.renameDocError.hidden = false;
+      }
+    } finally {
+      if (el.btnRenameDocSubmit) el.btnRenameDocSubmit.disabled = false;
+    }
+  });
+}
+
+async function toggleFavouriteDocument(doc) {
+  const nextPinned = !doc.pinned;
+  try {
+    const res = await fetch(`/api/documents/${encodeURIComponent(doc.id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned: nextPinned }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || "Failed to update favourite", "error");
+      return;
+    }
+    state.allDocs = [];
+    showToast(
+      nextPinned ? `Added "${doc.visible_name}" to Favourites` : `Removed "${doc.visible_name}" from Favourites`,
+      "success",
+    );
+    await fetchDocuments();
+  } catch (err) {
+    console.error("Failed to toggle favourite", err);
+    showToast("Error updating favourite", "error");
+  }
+}
+
+async function restoreDocument(doc) {
+  try {
+    const res = await fetch(`/api/documents/${encodeURIComponent(doc.id)}/restore`, {
+      method: "POST",
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || "Failed to restore item", "error");
+      return;
+    }
+    state.allDocs = [];
+    showToast(`Restored "${doc.visible_name}"`, "success");
+    await fetchDocuments();
+  } catch (err) {
+    console.error("Failed to restore item", err);
+    showToast("Error restoring item", "error");
+  }
+}
+
+// Confirmation and Document Deletion (Move to Trash)
 async function confirmDeleteDocument(doc) {
   const isFolder = doc.type === "CollectionType";
   const confirmMsg = isFolder
-    ? `Delete folder "${doc.visible_name}" and all its contents?\n\nThis will remove all nested documents and subfolders from your library.`
-    : `Are you sure you want to delete "${doc.visible_name}"?`;
+    ? `Move folder "${doc.visible_name}" and its contents to Trash?`
+    : `Move "${doc.visible_name}" to Trash?`;
 
   if (!confirm(confirmMsg)) return;
 
@@ -2909,7 +3328,13 @@ async function confirmDeleteDocument(doc) {
       showToast(err.detail || "Failed to delete item", "error");
       return;
     }
-    showToast(isFolder ? `Folder "${doc.visible_name}" deleted` : `"${doc.visible_name}" deleted`, "success");
+    state.allDocs = [];
+    showToast(
+      isFolder ? `Folder "${doc.visible_name}" moved to Trash` : `"${doc.visible_name}" moved to Trash`,
+      "success",
+      5000,
+      { actionLabel: "Undo", onAction: () => restoreDocument(doc) },
+    );
     await fetchDocuments();
   } catch (err) {
     console.error("Failed to delete item", err);
@@ -3043,6 +3468,9 @@ el.filterTabs.forEach((tab) => {
     el.filterTabs.forEach((t) => t.classList.remove("active"));
     tab.classList.add("active");
     state.currentFilter = tab.getAttribute("data-type") || "";
+    if (state.currentFilter === "trash") {
+      exitSelectionMode(false);
+    }
     fetchDocuments();
   });
 });
@@ -5173,6 +5601,7 @@ function navigateToView(viewName, updateHistory = true) {
     loadVisionSettings();
     loadTaskSyncSettings();
     loadDeliverySettings();
+    loadSecuritySettings();
     loadDemoModeStatus();
     updateSettingsSystemStats();
     applyAppTheme(state.themePreference);
@@ -8475,6 +8904,114 @@ document.getElementById("demo-mode-header-pill")?.addEventListener("click", () =
     document.getElementById("settings-demo")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, 60);
 });
+
+// --- Security Settings (Optional API Token) ---
+let _securityState = { auth_required: false, source: "none" };
+
+function renderSecuritySettings(data) {
+  _securityState = {
+    auth_required: Boolean(data && data.auth_required),
+    source: (data && data.source) || "none",
+  };
+  if (el.securityTokenStatus) {
+    if (_securityState.source === "environment") {
+      el.securityTokenStatus.textContent = "Active — configured via RMC_API_TOKEN environment variable.";
+    } else if (_securityState.source === "database") {
+      el.securityTokenStatus.textContent = "Active — token saved in Settings. Clients need Authorization: Bearer <token>.";
+    } else {
+      el.securityTokenStatus.textContent = "No token set — open access on your local network.";
+    }
+  }
+  if (el.btnSecurityGenerateToken) {
+    el.btnSecurityGenerateToken.disabled = _securityState.source === "environment";
+    el.btnSecurityGenerateToken.textContent = _securityState.auth_required ? "Regenerate Token" : "Generate Token";
+  }
+  if (el.btnSecurityClearToken) {
+    el.btnSecurityClearToken.style.display = _securityState.source === "database" ? "inline-flex" : "none";
+  }
+}
+
+async function loadSecuritySettings() {
+  try {
+    const res = await fetch("/api/settings/security");
+    if (!res.ok) return;
+    renderSecuritySettings(await res.json());
+  } catch (e) {
+    console.debug("Failed to load security settings", e);
+  }
+}
+
+if (el.btnSecurityGenerateToken) {
+  el.btnSecurityGenerateToken.addEventListener("click", async () => {
+    if (_securityState.auth_required) {
+      if (!confirm("Generate a new API token? Existing clients using the previous token will need to update it.")) {
+        return;
+      }
+    }
+    el.btnSecurityGenerateToken.disabled = true;
+    try {
+      const res = await fetch("/api/settings/security/token", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.detail || "Failed to generate API token", "error");
+        return;
+      }
+      renderSecuritySettings(data);
+      if (el.securityTokenValue) el.securityTokenValue.textContent = data.token || "";
+      if (el.securityTokenReveal) el.securityTokenReveal.style.display = "block";
+      showToast("API token generated — copy it now", "success");
+    } catch (e) {
+      showToast("Failed to generate API token", "error");
+    } finally {
+      el.btnSecurityGenerateToken.disabled = _securityState.source === "environment";
+    }
+  });
+}
+
+if (el.btnSecurityCopyToken) {
+  el.btnSecurityCopyToken.addEventListener("click", async () => {
+    const val = el.securityTokenValue ? el.securityTokenValue.textContent : "";
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      showToast("API token copied to clipboard", "success");
+    } catch (_) {
+      showToast("Could not copy automatically — select the token text to copy", "info");
+    }
+  });
+}
+
+if (el.btnSecurityDismissToken) {
+  el.btnSecurityDismissToken.addEventListener("click", () => {
+    if (el.securityTokenValue) el.securityTokenValue.textContent = "";
+    if (el.securityTokenReveal) el.securityTokenReveal.style.display = "none";
+  });
+}
+
+if (el.btnSecurityClearToken) {
+  el.btnSecurityClearToken.addEventListener("click", async () => {
+    if (!confirm("Clear the API token? Anyone who can reach this server will have open access without a token.")) {
+      return;
+    }
+    el.btnSecurityClearToken.disabled = true;
+    try {
+      const res = await fetch("/api/settings/security/token", { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.detail || "Failed to clear API token", "error");
+        return;
+      }
+      if (el.securityTokenValue) el.securityTokenValue.textContent = "";
+      if (el.securityTokenReveal) el.securityTokenReveal.style.display = "none";
+      renderSecuritySettings(data);
+      showToast("API token cleared", "success");
+    } catch (_) {
+      showToast("Failed to clear API token", "error");
+    } finally {
+      el.btnSecurityClearToken.disabled = false;
+    }
+  });
+}
 
 // --- Initialization & Routing ---
 setViewMode(state.viewMode);

@@ -1216,6 +1216,9 @@ class NotebookEditor:
         if not doc:
             raise FileNotFoundError(f"Document {doc_id} not found")
 
+        if doc["deleted"] or doc["parent_id"] == "trash":
+            raise ValueError("Restore the item from Trash before moving it")
+
         # The Tasks notebook must always stay on the main page (root)
         if (
             doc.get("type") != "CollectionType"
@@ -1241,42 +1244,7 @@ class NotebookEditor:
 
         previous_parent_id = doc.get("parent_id") or ""
 
-        # Update metadata blob if present
-        now_ms = str(int(time.time() * 1000))
-        meta_key = f"{doc_id}.metadata"
-        files = doc.get("files", [])
-        meta_file = next((f for f in files if f["file_id"] == meta_key), None)
-        if meta_file and self.blob_store.has(meta_file["blob_hash"]):
-            try:
-                meta_dict = json.loads(self.blob_store.get(meta_file["blob_hash"]).decode("utf-8"))
-            except Exception:
-                meta_dict = {}
-            meta_dict["parent"] = new_parent_id or ""
-            meta_dict["lastModified"] = now_ms
-            new_meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
-            new_meta_hash = hashlib.sha256(new_meta_bytes).hexdigest()
-            self.blob_store.put(new_meta_hash, new_meta_bytes)
-
-            updated_files = [
-                {**f, "blob_hash": new_meta_hash, "size": len(new_meta_bytes)}
-                if f["file_id"] == meta_key else f
-                for f in files
-            ]
-            entries = [
-                Entry(hash=f["blob_hash"], type="0", doc_id=f["file_id"], subfiles=0, size=f["size"])
-                for f in updated_files
-            ]
-            new_doc_hash = compute_doc_index_hash(entries)
-            self.db.set_document_files(new_doc_hash, updated_files)
-            if doc.get("pages"):
-                self.db.set_document_pages(new_doc_hash, doc["pages"])
-            doc["doc_hash"] = new_doc_hash
-
-        # Update DB parent_id
-        self.db.update_document_parent(doc_id, new_parent_id)
-        doc["parent_id"] = new_parent_id
-        doc["last_modified"] = now_ms
-        self.db.upsert_document(doc)
+        self._patch_local_metadata(doc, {"parent": new_parent_id})
 
         return {
             "id": doc_id,
@@ -1358,16 +1326,68 @@ class NotebookEditor:
             result["target_parent_id"] = target_parent_id
         return result
 
-    def delete_document(self, doc_id: str) -> dict[str, Any]:
-        """Soft delete a document or folder (including all nested descendants)."""
+    def _patch_local_metadata(self, doc: dict[str, Any], updates: dict[str, Any]) -> None:
+        """Keep the library row and the versioned .metadata blob in step."""
+        now_ms = str(int(time.time() * 1000))
+        meta_key = f"{doc['id']}.metadata"
+        files = doc.get("files", [])
+        meta_file = next((f for f in files if f["file_id"] == meta_key), None)
+        if meta_file and self.blob_store.has(meta_file["blob_hash"]):
+            meta_dict = json.loads(self.blob_store.get(meta_file["blob_hash"]))
+            meta_dict.update(updates)
+            meta_dict["lastModified"] = now_ms
+            new_meta_bytes = json.dumps(meta_dict, indent=2).encode("utf-8")
+            new_meta_hash = hashlib.sha256(new_meta_bytes).hexdigest()
+            self.blob_store.put(new_meta_hash, new_meta_bytes)
+
+            updated_files = [
+                {**f, "blob_hash": new_meta_hash, "size": len(new_meta_bytes)}
+                if f["file_id"] == meta_key else f
+                for f in files
+            ]
+            entries = [
+                Entry(hash=f["blob_hash"], type="0", doc_id=f["file_id"], subfiles=0, size=f["size"])
+                for f in updated_files
+            ]
+            new_doc_hash = compute_doc_index_hash(entries)
+            self.db.set_document_files(new_doc_hash, updated_files)
+            if doc.get("pages"):
+                self.db.set_document_pages(new_doc_hash, doc["pages"])
+            doc["doc_hash"] = new_doc_hash
+
+        for key, field in (("parent", "parent_id"), ("visibleName", "visible_name"), ("pinned", "pinned")):
+            if key in updates:
+                doc[field] = updates[key]
+        doc["last_modified"] = now_ms
+        self.db.upsert_document(doc)
+
+    def update_document_metadata(self, doc_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         doc = self.db.get_document(doc_id)
-        if not doc:
+        if not doc or doc["deleted"]:
             raise FileNotFoundError(f"Document {doc_id} not found")
+        self._patch_local_metadata(doc, updates)
+        return self.db.get_document(doc_id) or doc
 
-        affected_ids = self.db.soft_delete_document(doc_id)
+    def delete_document(self, doc_id: str) -> dict[str, Any]:
+        """Move only the top item to Trash, preserving its entire subtree."""
+        doc = self.db.get_document(doc_id)
+        if not doc or doc["deleted"]:
+            raise FileNotFoundError(f"Document {doc_id} not found")
+        affected = [doc_id]
+        if doc["type"] == "CollectionType":
+            affected.extend(self.db.get_descendant_ids(doc_id))
+        self._patch_local_metadata(doc, {"parent": "trash"})
+        return {"id": doc_id, "visible_name": doc["visible_name"], "deleted_ids": affected}
 
-        return {
-            "id": doc_id,
-            "visible_name": doc["visible_name"],
-            "deleted_ids": affected_ids,
-        }
+    def restore_document(self, doc_id: str) -> dict[str, Any]:
+        doc = self.db.get_document(doc_id)
+        if not doc or doc["deleted"]:
+            raise FileNotFoundError(f"Document {doc_id} not found")
+        if doc["parent_id"] != "trash":
+            raise ValueError("Document is not in Trash")
+
+        parent = self.db.get_state(f"trash_prev_parent:{doc_id}")
+        if parent and not any(folder["id"] == parent for folder in self.db.get_folder_tree()):
+            parent = ""
+        self._patch_local_metadata(doc, {"parent": parent})
+        return {"id": doc_id, "visible_name": doc["visible_name"], "parent_id": parent}

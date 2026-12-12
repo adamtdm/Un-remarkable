@@ -6895,3 +6895,91 @@ html[data-ui="mac"] .btn-select-mode[aria-pressed="true"] {
 .new-folder-field input:user-invalid {
   border-color: var(--danger);
 }
+
+/* --- Security Settings Token Panel --- */
+.security-token-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.security-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.security-token-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.security-token-reveal {
+  padding: 0.85rem 1rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-tertiary);
+}
+
+.security-token-warning {
+  margin: 0 0 0.5rem 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.security-token-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.security-token-code {
+  flex: 1 1 220px;
+  padding: 0.45rem 0.65rem;
+  border-radius: var(--radius-sm);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.82rem;
+  word-break: break-all;
+  user-select: all;
+}
+
+/* --- Favourite Indicator & Trash Restore --- */
+.doc-fav-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent, #f59e0b);
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.doc-fav-indicator svg {
+  display: block;
+}
+
+.shelf-thumb-folder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+
+.btn-restore-inline {
+  margin-top: 0.4rem;
+  width: 100%;
+  justify-content: center;
+}
+
+.doc-list-item .btn-restore-inline {
+  margin-top: 0;
+  width: auto;
+  flex-shrink: 0;
+}

@@ -61,6 +61,16 @@ CREATE TABLE IF NOT EXISTS documents (
     updated_at REAL NOT NULL
 );
 
+-- A tablet trashes a folder by changing only its own parent. UNION also
+-- terminates if a corrupt library contains a cycle.
+CREATE VIEW IF NOT EXISTS trashed_documents AS
+WITH RECURSIVE trash(id) AS (
+    SELECT id FROM documents WHERE parent_id = 'trash'
+    UNION
+    SELECT d.id FROM documents d JOIN trash t ON d.parent_id = t.id
+)
+SELECT id FROM trash;
+
 CREATE TABLE IF NOT EXISTS document_versions (
     doc_id TEXT NOT NULL,
     doc_hash TEXT NOT NULL,
@@ -302,6 +312,15 @@ class Database:
         doc_id = doc_data["id"]
         doc_hash = doc_data.get("doc_hash", "")
         with self.connect() as conn:
+            if doc_data.get("parent_id") == "trash":
+                # Preserve the last live parent on both local deletes and incoming tablet moves.
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO sync_state (key, value, updated_at)
+                    SELECT ?, parent_id, ? FROM documents WHERE id = ? AND parent_id != 'trash'
+                    """,
+                    (f"trash_prev_parent:{doc_id}", now, doc_id),
+                )
             conn.execute(
                 """
                 INSERT INTO documents (
@@ -459,6 +478,7 @@ class Database:
         parent_id: str | None = None,
         include_deleted: bool = False,
         file_type: str | None = None,
+        pinned: bool | None = None,
     ) -> list[dict[str, Any]]:
         query = """
         SELECT d.*, COALESCE(df.total_size, 0) AS total_size
@@ -475,6 +495,12 @@ class Database:
 
         if not include_deleted:
             query += " AND d.deleted = 0"
+            if parent_id != "trash":
+                query += " AND d.id NOT IN trashed_documents"
+
+        if pinned is not None:
+            query += " AND d.pinned = ?"
+            params.append(pinned)
 
         if parent_id is not None:
             query += " AND d.parent_id = ?"
@@ -633,7 +659,7 @@ class Database:
         """Get all non-deleted folders with hierarchical path, depth, and child counts."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, visible_name, parent_id, last_modified, exclude_from_search FROM documents WHERE type = 'CollectionType' AND deleted = 0"
+                "SELECT id, visible_name, parent_id, last_modified, exclude_from_search FROM documents WHERE type = 'CollectionType' AND deleted = 0 AND id NOT IN trashed_documents"
             ).fetchall()
 
         folder_map = {r["id"]: dict(r) for r in rows}
@@ -680,30 +706,6 @@ class Database:
                 "UPDATE documents SET parent_id = ?, updated_at = ? WHERE id = ?",
                 (new_parent_id, now, doc_id),
             )
-
-    def soft_delete_document(self, doc_id: str) -> list[str]:
-        """Mark document and all its descendants as deleted. Purges search index and tasks."""
-        row = self.get_document(doc_id)
-        if not row:
-            return []
-
-        affected_ids = [doc_id]
-        if row.get("type") == "CollectionType":
-            descendants = self.get_descendant_ids(doc_id)
-            affected_ids.extend(descendants)
-
-        now = time.time()
-        placeholders = ",".join("?" for _ in affected_ids)
-        with self.connect() as conn:
-            conn.execute(
-                f"UPDATE documents SET deleted = 1, updated_at = ? WHERE id IN ({placeholders})",
-                [now, *affected_ids],
-            )
-            conn.execute(
-                f"DELETE FROM search_index WHERE doc_id IN ({placeholders})",
-                affected_ids,
-            )
-        return affected_ids
 
     def set_exclude_from_search(self, doc_id: str, exclude: bool) -> list[str]:
         """Toggle exclusion for a document or folder. Recursively excludes all descendants. Purges non-title search index entries if excluded."""
@@ -812,7 +814,7 @@ class Database:
             d.exclude_from_search
         FROM search_index s
         JOIN documents d ON s.doc_id = d.id
-        WHERE search_index MATCH ? AND d.deleted = 0 {note_filter} {exclude_filter}
+        WHERE search_index MATCH ? AND d.deleted = 0 AND d.id NOT IN trashed_documents {note_filter} {exclude_filter}
         ORDER BY rank
         LIMIT ?
         """
@@ -837,7 +839,7 @@ class Database:
                         d.exclude_from_search
                     FROM search_index s
                     JOIN documents d ON s.doc_id = d.id
-                    WHERE s.content LIKE ? AND d.deleted = 0 {note_filter} {exclude_filter}
+                    WHERE s.content LIKE ? AND d.deleted = 0 AND d.id NOT IN trashed_documents {note_filter} {exclude_filter}
                     LIMIT ?
                     """,
                     (f"%{clean_query}%", fetch_limit),
@@ -977,7 +979,7 @@ class Database:
         FROM tasks t
         LEFT JOIN documents d ON t.doc_id = d.id
         WHERE t.external_provider = ? AND t.external_list_id = ?
-          AND (d.deleted IS NULL OR d.deleted = 0)
+          AND (d.deleted IS NULL OR (d.deleted = 0 AND d.id NOT IN trashed_documents))
         """
         params: list[Any] = [provider, list_id]
         if status:
@@ -1023,7 +1025,7 @@ class Database:
                 WHERE (t.status = 'open' OR t.create_attempt_at IS NOT NULL)
                   AND COALESCE(t.sync_source, 'remarkable') = 'remarkable'
                   AND COALESCE(t.external_id, '') = ''
-                  AND (d.deleted IS NULL OR d.deleted = 0)
+                  AND (d.deleted IS NULL OR (d.deleted = 0 AND d.id NOT IN trashed_documents))
                 ORDER BY t.created_at ASC
                 """
             ).fetchall()
@@ -1105,7 +1107,7 @@ class Database:
         SELECT t.*, d.visible_name AS doc_name, d.parent_id, d.exclude_from_search AS doc_excluded, d.deleted AS doc_deleted
         FROM tasks t
         LEFT JOIN documents d ON t.doc_id = d.id
-        WHERE (t.external_id != '' OR d.deleted IS NULL OR d.deleted = 0)
+        WHERE (t.external_id != '' OR d.deleted IS NULL OR (d.deleted = 0 AND d.id NOT IN trashed_documents))
         """
         params: list[Any] = []
         if status:

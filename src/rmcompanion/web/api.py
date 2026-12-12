@@ -31,6 +31,8 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from rmcompanion import __version__
+from rmcompanion.capabilities import CAPABILITIES
 from rmcompanion.cloud.auth import AuthManager
 from rmcompanion.config import Settings
 from rmcompanion.converter.engine import QUALITY_PROFILES, ConverterEngine
@@ -289,9 +291,22 @@ def get_router(
         )
 
     @r.get("/status")
-    async def get_status() -> dict[str, Any]:
+    async def get_status(request: Request) -> dict[str, Any]:
         """System status, sync state, and auth status. Polled by the Docker healthcheck, so keep it cheap."""
-        return {"sync": sync_engine.status, "demo_mode": sync_engine.demo_mode}
+        sync = sync_engine.status
+        if request.state.auth_required and not request.state.authenticated:
+            # Discovery must not reveal document names, file paths or upstream errors.
+            sync.update(progress={}, last_error="", last_root_hash="")
+        return {
+            "contract": 1,
+            "app": "container",
+            "version": __version__,
+            "auth_required": request.state.auth_required,
+            "engine": db.task_engine_enabled,
+            "capabilities": list(CAPABILITIES),
+            "sync": sync,
+            "demo_mode": sync_engine.demo_mode,
+        }
 
     @r.get("/demo")
     def get_demo_status() -> dict[str, Any]:
@@ -337,15 +352,23 @@ def get_router(
     @r.get("/documents")
     def list_documents(
         parent_id: str = "",
+        parent: str | None = None,
         include_deleted: bool = False,
         file_type: str | None = None,
         type: str | None = None,
+        pinned: bool | None = None,
         all: bool = False,
     ) -> list[dict[str, Any]]:
         """List documents in a given folder, or across all folders when all=true."""
-        pid: str | None = None if all else (parent_id if parent_id else "")
+        effective_parent = parent if parent is not None else parent_id
+        pid: str | None = None if all else (effective_parent if effective_parent else "")
         effective_file_type = file_type or type
-        return db.list_documents(parent_id=pid, include_deleted=include_deleted, file_type=effective_file_type)
+        return db.list_documents(
+            parent_id=pid,
+            include_deleted=include_deleted,
+            file_type=effective_file_type,
+            pinned=pinned,
+        )
 
     @r.get("/documents/continue-reading")
     def continue_reading(limit: int = 10) -> dict[str, Any]:
@@ -422,16 +445,12 @@ def get_router(
 
     @r.delete("/documents/{doc_id}")
     async def delete_document(doc_id: str) -> dict[str, Any]:
-        """Soft delete a document or folder (plus descendants) and remove from reMarkable Cloud."""
+        """Move a document or folder to Trash and push to reMarkable Cloud."""
         if not editor:
             raise HTTPException(status_code=503, detail="Notebook editor not available")
         try:
             res = editor.delete_document(doc_id)
-            deleted_ids = res.get("deleted_ids") or [doc_id]
-            if len(deleted_ids) > 1 and hasattr(sync_engine, "delete_remote_documents"):
-                sync_engine.spawn(sync_engine.delete_remote_documents(deleted_ids))
-            else:
-                sync_engine.spawn(sync_engine.delete_remote_document(doc_id))
+            sync_engine.spawn(sync_engine.move_remote_document(doc_id, "trash"))
             return {"status": "ok", "result": res}
         except FileNotFoundError as e:
             raise HTTPException(status_code=404, detail=str(e))
@@ -455,6 +474,8 @@ def get_router(
         doc = db.get_document(doc_id)
         if not doc:
             raise HTTPException(status_code=404, detail="Document not found")
+        # Older clients use deleted to identify items moved to Trash.
+        doc["deleted"] = doc["deleted"] or doc["parent_id"] == "trash"
         versions = db.list_versions(doc_id)
         doc["versions"] = versions
         doc.update(db.get_view_prefs(doc_id))
