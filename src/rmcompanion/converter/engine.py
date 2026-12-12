@@ -7,6 +7,8 @@ lean, single-layer PDFs sized to the target reMarkable screen.
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import ctypes.util
 import io
 import logging
 import time
@@ -24,6 +26,34 @@ from rmcompanion.store.blob_store import BlobStore
 from rmcompanion.store.db import Database
 
 logger = logging.getLogger(__name__)
+
+
+IMAGE_TYPES = {"jpg", "jpeg", "png", "webp"}
+
+
+def _webp_png(data: bytes) -> bytes:
+    """MuPDF lacks a WebP decoder. Decode into a bounded caller-owned buffer."""
+    name = ctypes.util.find_library("webp")
+    if not name:
+        raise ValueError("Install libwebp to convert WebP images")
+    lib = ctypes.CDLL(name)
+    int_ptr = ctypes.POINTER(ctypes.c_int)
+    lib.WebPGetInfo.argtypes = [ctypes.c_char_p, ctypes.c_size_t, int_ptr, int_ptr]
+    lib.WebPDecodeRGBAInto.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+    ]
+    lib.WebPDecodeRGBAInto.restype = ctypes.c_void_p
+    w, h = ctypes.c_int(), ctypes.c_int()
+    if not lib.WebPGetInfo(data, len(data), ctypes.byref(w), ctypes.byref(h)):
+        raise ValueError("Invalid WebP image")
+    if w.value <= 0 or h.value <= 0 or w.value * h.value > 40_000_000:
+        raise ValueError("WebP image dimensions out of range")
+    rgba = ctypes.create_string_buffer(w.value * h.value * 4)
+    if not lib.WebPDecodeRGBAInto(data, len(data), rgba, len(rgba), w.value * 4):
+        raise ValueError("Could not decode WebP image")
+    pix = pymupdf.Pixmap(pymupdf.csRGB, w.value, h.value, rgba.raw, True)
+    pix.set_alpha(rgba.raw[3::4], premultiply=True)
+    return pix.tobytes("png")
 
 
 @dataclass(frozen=True)
@@ -151,8 +181,16 @@ class ConverterEngine:
         profile = QUALITY_PROFILES.get(quality_stop, QUALITY_PROFILES[3])
         out_pdf = pymupdf.open()
 
-        # Handle CBZ (ZIP of images)
-        if input_type.lower() == "cbz":
+        if input_type.lower() in IMAGE_TYPES:
+            data = source.read_bytes() if isinstance(source, Path) else source
+            if input_type.lower() == "webp":
+                data = _webp_png(data)
+            if progress_cb:
+                progress_cb(1, 1, "Processing image")
+            with pymupdf.open(stream=data, filetype="image") as image:
+                self._process_and_insert_page(image[0], out_pdf, profile, False, False, device=device)
+
+        elif input_type.lower() == "cbz":
             zip_target = source if isinstance(source, Path) else io.BytesIO(source)
             with zipfile.ZipFile(zip_target) as z:
                 valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
@@ -164,6 +202,8 @@ class ConverterEngine:
                     if progress_cb:
                         progress_cb(idx + 1, total, f"Processing page {idx + 1} of {total}")
                     raw_img = z.read(name)
+                    if name.lower().endswith(".webp"):
+                        raw_img = _webp_png(raw_img)
                     with pymupdf.open(stream=raw_img, filetype="image") as img_doc:
                         self._process_and_insert_page(
                             img_doc[0], out_pdf, profile, split_spreads, manga_mode, device=device
@@ -311,8 +351,8 @@ class ConverterEngine:
     ) -> str:
         """Start asynchronous conversion of an uploaded file."""
         ext = Path(filename).suffix.lstrip(".").lower()
-        if ext not in {"pdf", "epub", "cbz"}:
-            raise ValueError(f"Unsupported format: .{ext} (must be .pdf, .epub, or .cbz)")
+        if ext not in IMAGE_TYPES | {"pdf", "epub", "cbz"}:
+            raise ValueError(f"Unsupported format: .{ext}")
 
         return self._launch_job(
             source_name=filename,

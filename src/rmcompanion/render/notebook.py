@@ -1,4 +1,4 @@
-"""Renders reMarkable .rm v6 scene files to SVG vector graphics."""
+"""Renders reMarkable .rm v3/v5 lines and v6 scene files to SVG vector graphics."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from rmscene import scene_items as si
 from rmscene.scene_stream import UnreadableBlock, read_blocks
 from rmscene.text import TextDocument
 
+from rmcompanion.render.legacy import V3, V5, legacy_lines
 from rmcompanion.render.writing_tools import create_pen
 
 logger = logging.getLogger(__name__)
@@ -201,6 +202,12 @@ def _dark_image(data: bytes) -> bytes:
     return out.tobytes("png")
 
 
+def extended_height(frame: int, bottom: float) -> int:
+    """Leave 120 units below content, extending by thirds of a tablet frame."""
+    steps = max(0, math.ceil((bottom + 120 - frame) * 3 / frame))
+    return frame + round(steps * frame / 3)
+
+
 def render_rm_to_svg(
     rm_data: bytes | BinaryIO,
     dark_mode: bool = False,
@@ -219,29 +226,27 @@ def render_rm_to_svg(
     if not isinstance(rm_data, bytes):
         rm_data = rm_data.read()
 
-    tree: SceneTree = read_tree(io.BytesIO(rm_data))
-    page_images = read_page_images(rm_data) if images else []
+    legacy = rm_data.startswith((V3, V5))
+    tree = SceneTree() if legacy else read_tree(io.BytesIO(rm_data))
+    page_images = read_page_images(rm_data) if images and not legacy else []
 
-    # Detect paper size (defaults to Paper Pro 1620x2160 or user target)
-    width = target_width or RM_PRO_WIDTH
-    base_height = target_height or RM_PRO_HEIGHT
-
-    # Check if scene tree specifies custom paper size
-    scene_info = getattr(tree, "info", None)
-    if scene_info and getattr(scene_info, "paper_size", None):
-        ps = scene_info.paper_size
-        if isinstance(ps, (tuple, list)) and len(ps) >= 2 and ps[0] > 0 and ps[1] > 0:
-            if not target_width:
-                width = ps[0]
-            if not target_height:
-                base_height = ps[1]
+    # Only horizontal ink outside the RM2 frame indicates a wider tablet.
+    paper = getattr(tree.scene_info, "paper_size", None)
+    if not paper or min(paper) <= 0:
+        paper = (RM_PRO_WIDTH, RM_PRO_HEIGHT) if clip_to_page and not legacy else (RM2_WIDTH, RM2_HEIGHT)
+    if not target_width and paper[0] <= RM2_WIDTH and any(
+        abs(p.x) > 706 for line in tree.walk() if isinstance(line, si.Line) for p in line.points
+    ):
+        paper = (RM_PRO_WIDTH, RM_PRO_HEIGHT)
+    width = target_width or paper[0]
+    base_height = target_height or paper[1]
 
     half_w = width // 2
     bg_color = "#18181b" if dark_mode else "#ffffff"
     text_color = "#f4f4f5" if dark_mode else "#18181b"
 
     anchor_map = build_anchor_map(tree.root_text, base_height)
-    max_y = float(base_height)
+    max_y = 0.0
 
     # 1. Render typed text into buffer first so we can measure vertical extent
     typed_buf = io.StringIO()
@@ -257,7 +262,7 @@ def render_rm_to_svg(
                 raw_str = str(p).strip()
                 if not raw_str:
                     continue
-                max_y = max(max_y, y_offset + 60.0)
+                max_y = max(max_y, y_offset)
 
                 escaped = escape(raw_str)
 
@@ -288,6 +293,7 @@ def render_rm_to_svg(
     group_offsets: dict[CrdtId, tuple[float, float]] = {}
 
     def draw_group(group: si.Group, cur_ax: float, cur_ay: float) -> None:
+        nonlocal max_y
         gx, gy = get_group_anchor(group, anchor_map)
         total_ax = cur_ax + gx
         total_ay = cur_ay + gy
@@ -299,6 +305,9 @@ def render_rm_to_svg(
                 draw_group(child, total_ax, total_ay)
             elif isinstance(child, si.Line):
                 draw_line(child, total_ax, total_ay)
+            elif isinstance(child, si.GlyphRange):
+                for rect in child.rectangles:
+                    max_y = max(max_y, total_ay + rect.y + rect.h)
 
     def draw_line(line: si.Line, ax: float, ay: float) -> None:
         nonlocal max_y
@@ -341,7 +350,14 @@ def render_rm_to_svg(
                 f'style="{blend_style}" points="{pts_str}" />\n'
             )
 
-    draw_group(tree.root, 0.0, 0.0)
+    if legacy:
+        # Legacy coordinates start at the left edge, including on PDF overlays.
+        ink.write(f'    <g transform="translate({-half_w} 0) scale({width / RM2_WIDTH} {base_height / RM2_HEIGHT})">\n')
+        for line in legacy_lines(rm_data):
+            draw_line(line, 0, 0)
+        ink.write('    </g>\n')
+    else:
+        draw_group(tree.root, 0.0, 0.0)
 
     # 3. Pasted images, then the ink drawn over them
     images_buf = io.StringIO()
@@ -365,8 +381,8 @@ def render_rm_to_svg(
         )
 
     height = base_height
-    if not clip_to_page and target_height is None and max_y > base_height:
-        height = math.ceil(max_y + 120)
+    if not clip_to_page and target_height is None:
+        height = extended_height(base_height, max_y)
 
     viewbox = f"{-half_w} 0 {width} {height}"
     out = io.StringIO()

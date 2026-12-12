@@ -33,7 +33,12 @@ from starlette.background import BackgroundTask
 
 from rmcompanion.cloud.auth import AuthManager
 from rmcompanion.config import Settings
-from rmcompanion.converter.engine import QUALITY_PROFILES, ConverterEngine
+from rmcompanion.converter.engine import (
+    DEVICE_SPECS,
+    IMAGE_TYPES,
+    QUALITY_PROFILES,
+    ConverterEngine,
+)
 from rmcompanion.delivery.manager import DeliveryManager
 from rmcompanion.delivery.models import DeliverySettings
 from rmcompanion.delivery.rss_directory import (
@@ -52,6 +57,13 @@ from rmcompanion.reading import (
     document_highlights,
     highlights_markdown,
     table_of_contents,
+)
+from rmcompanion.render.epub import (
+    EPUB_ITEM_CSP,
+    EpubLimitError,
+    EpubPathError,
+    read_epub_item,
+    read_epub_manifest,
 )
 from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
@@ -483,6 +495,56 @@ def get_router(
             raise HTTPException(status_code=404, detail="Document not found")
         return doc
 
+    def _epub_blob_path(doc: dict[str, Any]) -> Path:
+        files = {f["file_id"]: f["blob_hash"] for f in doc.get("files", [])}
+        epub_key = next((k for k in files if k.endswith(".epub")), None)
+        if not epub_key or not blob_store.has(files[epub_key]):
+            raise HTTPException(status_code=404, detail="EPUB file not found for this document")
+        path = blob_store.get_path(files[epub_key])
+        if not path or not path.is_file():
+            raise HTTPException(status_code=404, detail="EPUB file missing from blob store")
+        return path
+
+    @r.get("/documents/{doc_id}/epub/manifest")
+    async def get_epub_manifest(doc_id: str) -> dict[str, Any]:
+        """Return spine chapters, table of contents, and proportional chapter weights for an EPUB."""
+        doc = _doc_or_404(doc_id)
+        epub_path = _epub_blob_path(doc)
+        has_pdf = any(f["file_id"].endswith(".pdf") and blob_store.has(f["blob_hash"]) for f in doc.get("files", []))
+        try:
+            manifest = await asyncio.to_thread(read_epub_manifest, epub_path)
+        except EpubLimitError as e:
+            raise HTTPException(status_code=413, detail=str(e))
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        return {**manifest, "has_pdf": has_pdf}
+
+    @r.get("/documents/{doc_id}/epub/item")
+    async def get_epub_item(doc_id: str, path: str = Query(..., min_length=1)) -> Response:
+        """Serve a single sanitised EPUB resource (XHTML, CSS, image, font) with restrictive CSP."""
+        doc = _doc_or_404(doc_id)
+        epub_path = _epub_blob_path(doc)
+        try:
+            content, media_type = await asyncio.to_thread(read_epub_item, epub_path, doc_id, path)
+        except EpubPathError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except EpubLimitError as e:
+            raise HTTPException(status_code=413, detail=str(e))
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="EPUB item not found")
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "Content-Security-Policy": EPUB_ITEM_CSP,
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Cache-Control": "private, max-age=300",
+            },
+        )
+
     @r.get("/documents/{doc_id}/toc")
     async def get_toc(doc_id: str) -> dict[str, Any]:
         """The book's table of contents, with reader page numbers."""
@@ -795,8 +857,9 @@ def get_router(
         manga_mode: bool = Form(False),
         device: str = Form("paper_pro"),
         parent_id: str = Form(""),
+        profile: str | None = Form(None),
     ) -> dict[str, Any]:
-        """Upload and convert an external file (PDF, EPUB, CBZ)."""
+        """Upload and convert an external document or image."""
         if not converter_engine:
             raise HTTPException(status_code=503, detail="Converter engine not initialized")
         try:
@@ -807,7 +870,7 @@ def get_router(
                 quality_stop=quality_stop,
                 split_spreads=split_spreads,
                 manga_mode=manga_mode,
-                device=device,
+                device=profile or device,
                 parent_id=parent_id,
             )
             return {"ok": True, "job_id": job_id}
@@ -1692,16 +1755,19 @@ def get_router(
 
                 cloud_upload = (not sync_engine.demo_mode) and sync_engine.auth.tokens.is_authenticated
 
-                optimize = device in {"paper_pro", "rm2", "rm1"} and ext in {"pdf", "epub", "cbz"} and converter_engine
+                # Images always need a PDF wrapper, including drag-and-drop ("none").
+                optimize = ext in IMAGE_TYPES or (device in DEVICE_SPECS and ext in {"pdf", "epub", "cbz"})
                 if optimize or ext in {"pdf", "epub"}:
                     data, ftype = content, ext
                     if optimize:
+                        if not converter_engine:
+                            raise ValueError("Converter engine not initialized")
                         data = await asyncio.to_thread(
                             converter_engine.convert_sync,
                             input_source=content,
                             input_type=ext,
                             quality_stop=quality_stop,
-                            device=device,
+                            device=device if device in DEVICE_SPECS else "paper_pro",
                         )
                         ftype = "pdf"
                     entry = {"file": orig_name, "type": ftype, "optimized": bool(optimize)}

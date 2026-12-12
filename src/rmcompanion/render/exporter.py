@@ -80,7 +80,7 @@ class Exporter:
         rm_blob_hash = files.get(rm_file_key, "")
 
         # Cache key based on actual content blob hashes, not mutable metadata doc_hash
-        cache_key = f"page_{doc_id}_{page_idx}_{page_id}_{redir}_{pdf_blob_hash}_{rm_blob_hash}_{'dark' if dark_mode else 'light'}_v6"
+        cache_key = f"page_{doc_id}_{page_idx}_{page_id}_{redir}_{pdf_blob_hash}_{rm_blob_hash}_{'dark' if dark_mode else 'light'}_v7"
         cache_file = self._get_cache_path(cache_key, "svg")
         if cache_file.is_file():
             return cache_file.read_text(encoding="utf-8")
@@ -181,7 +181,7 @@ class Exporter:
 
         doc_hash = doc.get("doc_hash", "")
         mode_tag = "dark" if dark_mode else "light"
-        cache_key = f"thumb_{doc_hash}_{max_width}_{mode_tag}_v5"
+        cache_key = f"thumb_{doc_hash}_{max_width}_{mode_tag}_v6"
         cache_file = self._get_cache_path(cache_key, "png")
         if cache_file.is_file():
             return cache_file.read_bytes()

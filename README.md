@@ -148,7 +148,7 @@ Heavy fixed-layout EPUBs (e.g. *The Boys*) and multi-gigabyte graphic novels oft
 The built-in converter optimizes documents into lean, single-layer PDFs matching the target reMarkable screen:
 
 1. Click **⚡ Convert** in the top navigation or on any document card.
-2. Select an existing library document or upload an external file (`.pdf`, `.epub`, `.cbz`).
+2. Select an existing library document or upload an external file (`.pdf`, `.epub`, `.cbz`, `.jpg`, `.jpeg`, `.png`, `.webp`). Bulk import creates one single-page PDF per image. WebP requires `libwebp`, included in the Docker image.
 3. Select your target device profile (**reMarkable Paper Pro**, **Paper Pro Move**, **reMarkable 2**, or **reMarkable 1**).
 4. Choose your quality stop on the 5-stop slider:
    - **Stop 1 (Smallest):** Max 1600px, JPEG q65 (~75% reduction, fastest paging).

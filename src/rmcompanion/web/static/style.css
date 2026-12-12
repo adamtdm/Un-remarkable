@@ -6895,3 +6895,79 @@ html[data-ui="mac"] .btn-select-mode[aria-pressed="true"] {
 .new-folder-field input:user-invalid {
   border-color: var(--danger);
 }
+
+/* Fullscreen normally locks the viewport for gestures. Keep long sheets scrollable. */
+.reader-container.has-tall-page .reader-content { touch-action: pan-y pinch-zoom; }
+.reader-container.is-fullscreen.fit-page #reader-canvas-wrapper.has-tall-page {
+  height: auto;
+  margin: 0 auto;
+}
+.reader-container.is-fullscreen.fit-page .reader-canvas.tall-page {
+  height: auto;
+  max-height: none;
+  width: min(100%, 75dvh);
+  margin: 0;
+}
+
+/* --- Reflowable EPUB Reader --- */
+.epub-font-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.epub-font-scale-label {
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  min-width: 2.75rem;
+  text-align: center;
+}
+
+.tray-epub-font-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 0.5rem 0.75rem;
+}
+
+.reader-epub-wrapper {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: #fbfaf7;
+}
+
+[data-page-theme="dark"] .reader-epub-wrapper {
+  background-color: #18181b;
+}
+
+.reader-epub-frame {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  border: 0;
+  background: transparent;
+  display: block;
+}
+
+.reader-container.epub-mode .reader-content {
+  padding: 0;
+  overflow: hidden;
+  align-items: stretch;
+  touch-action: pan-y;
+}
+
+.reader-container.epub-mode .reader-click-zones {
+  display: none !important;
+}
+
+.reader-container.epub-mode #btn-fit-toggle,
+.reader-container.epub-mode #btn-two-page-toggle,
+.reader-container.epub-mode #btn-reader-type-toggle,
+.reader-container.epub-mode #btn-reader-type-mobile {
+  display: none !important;
+}
