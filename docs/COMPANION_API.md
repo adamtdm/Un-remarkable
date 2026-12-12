@@ -104,14 +104,14 @@ On success the companion writes a typed notebook into the "Meeting Notes" folder
 ### Converter (existing)
 
 `GET /api/converter/profiles` · `POST /api/converter/upload` (multipart: `file`, `profile`, `quality_stop`,
-`split_spreads`, `manga`) · `GET /api/converter/jobs/{id}` · `GET /api/converter/jobs/{id}/download`.
+`split_spreads`, `manga`, `push`) · `GET /api/converter/jobs/{id}` · `GET /api/converter/jobs/{id}/download`.
 Stops and profiles are fixed in `docs/converter-profiles.json`; every app's converter uses the same table.
 
 When `capabilities` includes `"office"`, the upload route also accepts Word, PowerPoint, Excel and OpenDocument
 files (`.doc .docx .odt .rtf .ppt .pptx .odp .xls .xlsx .ods`). They're converted with LibreOffice into a text PDF
 (searchable, not rasterised); quality and device settings don't apply. The job's `output_filename` is
 `<name>.pdf`, and when the companion is signed in to the reMarkable cloud the PDF is pushed to the tablet as
-`<name>`. Clients without their own Office engine (Android) send these files here.
+`<name>`. Send `push=false` to skip that push when the client delivers the PDF itself. Clients without their own Office engine (Android) send these files here.
 
 ## 5. Offline behaviour for clients
 

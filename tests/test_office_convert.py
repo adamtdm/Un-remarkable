@@ -71,13 +71,15 @@ def test_office_errors_are_clear(monkeypatch):
 
 @needs_soffice
 async def test_upload_job_accepts_docx_and_names_output_plainly(tmp_path):
-    engine = ConverterEngine(settings=Settings(data_dir=tmp_path))
-    job_id = await engine.start_job_from_upload("Plan.docx", make_docx("hello"))
+    sync = AsyncMock()
+    engine = ConverterEngine(settings=Settings(data_dir=tmp_path), sync_engine=sync)
+    job_id = await engine.start_job_from_upload("Plan.docx", make_docx("hello"), push_to_cloud=False)
     job = engine.get_job(job_id)
     assert job["output_filename"] == "Plan.pdf"
     await next(iter(engine._tasks))
     assert job["status"] == "done", job["error"]
     assert "hello" in pdf_text(Path(job["output_path"]).read_bytes())
+    sync.push_document.assert_not_awaited()
 
 
 @needs_soffice

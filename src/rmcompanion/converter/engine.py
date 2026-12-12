@@ -362,6 +362,7 @@ class ConverterEngine:
         manga_mode: bool = False,
         device: str = "paper_pro",
         parent_id: str = "",
+        push_to_cloud: bool = True,
     ) -> str:
         """Start asynchronous conversion of an uploaded file."""
         ext = Path(filename).suffix.lstrip(".").lower()
@@ -378,6 +379,7 @@ class ConverterEngine:
             manga_mode=manga_mode,
             device=device,
             parent_id=parent_id,
+            push_to_cloud=push_to_cloud,
         )
 
     def _launch_job(
@@ -391,6 +393,7 @@ class ConverterEngine:
         manga_mode: bool,
         device: str = "paper_pro",
         parent_id: str = "",
+        push_to_cloud: bool = True,
     ) -> str:
         # Evict oldest jobs when exceeding capacity
         while len(self._jobs) >= self.MAX_CONVERSION_JOBS:
@@ -466,7 +469,7 @@ class ConverterEngine:
                     job_info["reduction_percent"],
                 )
 
-                if self.sync_engine:
+                if self.sync_engine and push_to_cloud:
                     try:
                         clean_stem = Path(source_name).stem
                         dest_name = clean_stem if is_office else f"{clean_stem} (Optimized)"

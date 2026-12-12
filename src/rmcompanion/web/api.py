@@ -884,8 +884,9 @@ def get_router(
         device: str = Form("paper_pro"),
         parent_id: str = Form(""),
         profile: str | None = Form(None),
+        push: bool = Form(True),
     ) -> dict[str, Any]:
-        """Upload and convert an external document or image."""
+        """Upload and convert an external document or image. push=false skips sending the result to the tablet."""
         if not converter_engine:
             raise HTTPException(status_code=503, detail="Converter engine not initialized")
         try:
@@ -898,6 +899,7 @@ def get_router(
                 manga_mode=manga_mode,
                 device=profile or device,
                 parent_id=parent_id,
+                push_to_cloud=push,
             )
             return {"ok": True, "job_id": job_id}
         except ValueError as e:
