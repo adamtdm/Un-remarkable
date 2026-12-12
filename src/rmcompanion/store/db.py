@@ -105,6 +105,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
     tokenize = 'porter unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS meetings (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'processing',
+    summary TEXT,
+    markdown TEXT,
+    doc_id TEXT,
+    error TEXT
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY,
     doc_id TEXT NOT NULL,
@@ -852,6 +865,119 @@ class Database:
                     and (r["doc_id"] not in excluded_ids or r.get("source") == "title")
                 ]
             return results[:limit]
+
+    def ask_passages(self, words: list[str], doc_ids: list[str] | None) -> list[dict[str, Any]]:
+        """Rank matches in page bodies only. Excluded titles must never become AI sources."""
+        if not words or doc_ids == []:
+            return []
+        query = "content : (" + " OR ".join(f'"{word}"*' for word in words) + ")"
+        excluded = self.get_all_excluded_ids()
+        doc_ids_json = json.dumps(doc_ids or [])
+        with self.connect() as conn:
+            rows = conn.execute("""
+                SELECT s.doc_id, d.visible_name AS title, s.page_idx,
+                       snippet(search_index, 3, '', '', '…', 64) AS snippet
+                FROM search_index s JOIN documents d ON d.id=s.doc_id
+                WHERE search_index MATCH ? AND d.deleted=0 AND d.parent_id!='trash'
+                  AND d.type='DocumentType' AND d.exclude_from_search=0
+                  AND s.source NOT IN ('title','tag') AND s.page_idx >= 0
+                  AND (? IS NULL OR s.doc_id IN (SELECT value FROM json_each(?)))
+                ORDER BY rank
+            """, (query, None if doc_ids is None else 1, doc_ids_json))
+            passages = []
+            seen = set()
+            for row in rows:
+                page = (row["doc_id"], row["page_idx"])
+                if row["doc_id"] in excluded or page in seen:
+                    continue
+                seen.add(page)
+                passages.append({**row, "snippet": row["snippet"][:900]})
+                if len(passages) == 8:
+                    return passages
+            # Also include the opening page of non-excluded documents whose title matches the question.
+            title_rows = conn.execute("""
+                SELECT s.doc_id, d.visible_name AS title
+                FROM search_index s JOIN documents d ON d.id=s.doc_id
+                WHERE search_index MATCH ? AND d.deleted=0 AND d.parent_id!='trash'
+                  AND d.type='DocumentType' AND d.exclude_from_search=0
+                  AND s.source = 'title'
+                  AND (? IS NULL OR s.doc_id IN (SELECT value FROM json_each(?)))
+                ORDER BY rank
+                LIMIT 4
+            """, (query, None if doc_ids is None else 1, doc_ids_json)).fetchall()
+            for trow in title_rows:
+                tid = trow["doc_id"]
+                if tid in excluded:
+                    continue
+                body = conn.execute("""
+                    SELECT page_idx, substr(content, 1, 900) AS snippet
+                    FROM search_index
+                    WHERE doc_id=? AND source NOT IN ('title','tag') AND page_idx >= 0
+                    ORDER BY page_idx ASC LIMIT 1
+                """, (tid,)).fetchone()
+                if body and (tid, body["page_idx"]) not in seen:
+                    seen.add((tid, body["page_idx"]))
+                    passages.append({
+                        "doc_id": tid,
+                        "title": trow["title"],
+                        "page_idx": body["page_idx"],
+                        "snippet": body["snippet"],
+                    })
+                    if len(passages) == 8:
+                        break
+            return passages
+
+    def linked_text(self, doc_id: str) -> str:
+        if self.is_excluded_from_search(doc_id):
+            return ""
+        with self.connect() as conn:
+            rows = conn.execute("""
+                SELECT substr(s.content, 1, 6000) FROM search_index s JOIN documents d ON d.id=s.doc_id
+                WHERE s.doc_id=? AND s.source NOT IN ('title','tag') AND d.deleted=0
+                  AND d.parent_id!='trash' ORDER BY s.page_idx
+            """, (doc_id,))
+            text = ""
+            for row in rows:
+                text += row[0] + "\n"
+                if len(text) >= 6000:
+                    break
+            return text[:6000].strip()
+
+    def claim_meeting(self, payload: dict[str, Any]) -> bool:
+        """Only the winner of a concurrent POST/sync may generate notes or capture tasks."""
+        with self.connect() as conn:
+            return conn.execute("""
+                INSERT INTO meetings (id, title, started_at, ended_at, payload)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
+            """, (payload["id"], payload["title"], payload["started_at"], payload["ended_at"],
+                  json.dumps(payload))).rowcount == 1
+
+    def get_meeting(self, meeting_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM meetings WHERE id=?", (meeting_id,)).fetchone()
+        if not row:
+            return None
+        meeting = {k: v for k, v in dict(row).items() if v is not None}
+        meeting.update(json.loads(meeting.pop("payload")))
+        if "summary" in meeting:
+            meeting["summary"] = json.loads(meeting["summary"])
+        return meeting
+
+    def list_meetings(self, limit: int = -1) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("""
+                SELECT id, title, started_at, ended_at, status, doc_id FROM meetings
+                ORDER BY julianday(started_at) DESC, rowid DESC LIMIT ?
+            """, (limit,))
+            return [dict(row) for row in rows]
+
+    def finish_meeting(self, meeting_id: str, *, summary: dict[str, Any] | None = None,
+                       markdown: str | None = None, doc_id: str | None = None, error: str | None = None) -> None:
+        with self.connect() as conn:
+            conn.execute("""
+                UPDATE meetings SET status=?, summary=?, markdown=?, doc_id=?, error=? WHERE id=?
+            """, ("failed" if error else "done", json.dumps(summary) if summary else None,
+                  markdown, doc_id, error, meeting_id))
 
     # --- Task Consolidation ---
 

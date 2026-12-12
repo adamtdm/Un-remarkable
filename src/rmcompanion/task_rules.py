@@ -4,6 +4,8 @@ import hashlib
 import re
 
 GENERATED_TASK_TAG = "un-remarkable:generated-tasks"
+MEETING_PENDING_TAG = "un-remarkable:meeting-pending"
+MEETING_NOTES_TAG = "un-remarkable:meeting-notes"
 
 
 def clean_task_text(text: str) -> str:

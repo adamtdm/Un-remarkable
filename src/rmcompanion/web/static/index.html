@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="apple-touch-icon" href="/icon.svg?v=news2-20261103d">
   <link rel="icon" type="image/svg+xml" href="/icon.svg?v=news2-20261103d">
-  <link rel="stylesheet" href="/style.css?v=20261209-audit-fixes">
+  <link rel="stylesheet" href="/style.css?v=20261212-meetings-ask">
   <script>
     if (/^\/tasks\/?$/.test(location.pathname)) document.documentElement.dataset.view = "tasks";
     // Apply saved Theme, Experimental Mac UI (Column Rules), and Accent Colour immediately before first paint to prevent flicker
@@ -64,6 +64,8 @@
     <nav id="mac-section-tabs" class="mac-section-tabs" aria-label="Primary sections">
       <button type="button" class="mac-section-tab active" data-mac-tab="library">library</button>
       <a href="/tasks" class="mac-section-tab" data-mac-tab="tasks">tasks <span id="mac-tab-tasks-count" class="mac-tab-count"></span></a>
+      <button type="button" class="mac-section-tab" data-mac-tab="ask">ask</button>
+      <button type="button" class="mac-section-tab" data-mac-tab="meetings">meetings</button>
       <button type="button" class="mac-section-tab" data-mac-tab="highlights">highlights</button>
       <button type="button" class="mac-section-tab" data-mac-tab="settings">settings</button>
     </nav>
@@ -181,6 +183,23 @@
         <span>Tasks</span>
         <span id="tasks-badge" class="badge-count" style="display: none;">0</span>
       </a>
+
+      <button id="btn-ask-toggle" class="btn btn-sm" title="Ask a question across your notes" aria-label="Ask your notes">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+        </svg>
+        <span>Ask</span>
+      </button>
+
+      <button id="btn-meetings-toggle" class="btn btn-sm" title="AI meeting notes" aria-label="Meetings">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
+          <line x1="16" y1="2" x2="16" y2="6"></line>
+          <line x1="8" y1="2" x2="8" y2="6"></line>
+          <line x1="3" y1="10" x2="21" y2="10"></line>
+        </svg>
+        <span>Meetings</span>
+      </button>
 
       <button id="btn-highlights-toggle" class="btn btn-icon" title="Highlights from all your books" aria-label="Highlights">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l-6 6v3h9l3-3"></path><path d="M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"></path></svg>
@@ -760,6 +779,42 @@
         <a id="btn-highlights-export" class="btn btn-sm" href="/api/highlights?format=md" download>Export as Markdown</a>
       </div>
       <div id="highlights-list" class="highlights-list"></div>
+    </div>
+  </div>
+
+  <!-- Ask Modal: Q&A across indexed notes and PDFs -->
+  <div id="ask-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="ask-modal-title">
+      <div class="modal-header">
+        <h2 id="ask-modal-title">Ask your notes</h2>
+        <button id="btn-ask-close" class="btn btn-icon" aria-label="Close">✕</button>
+      </div>
+      <form id="ask-form" class="ask-form">
+        <input type="text" id="ask-input" class="modal-input" placeholder="Ask a question about your notes or PDFs…" autocomplete="off" required>
+        <button type="submit" id="btn-ask-submit" class="btn btn-primary">Ask</button>
+      </form>
+      <div id="ask-status" class="ask-status" style="display: none;"></div>
+      <div id="ask-result" class="ask-result" style="display: none;">
+        <div id="ask-answer" class="ask-answer"></div>
+        <div id="ask-sources-wrap" class="ask-sources-wrap" style="display: none;">
+          <h3 class="ask-sources-heading">Sources</h3>
+          <div id="ask-sources" class="ask-sources"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Meetings Modal: list of processed AI meeting notes -->
+  <div id="meetings-modal" class="modal-backdrop" style="display: none;">
+    <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="meetings-modal-title">
+      <div class="modal-header">
+        <h2 id="meetings-modal-title">Meetings</h2>
+        <div style="display: flex; align-items: center; gap: 0.5rem;">
+          <button type="button" id="btn-meetings-refresh" class="btn btn-sm">Refresh</button>
+          <button type="button" id="btn-meetings-close" class="btn btn-icon" aria-label="Close">✕</button>
+        </div>
+      </div>
+      <div id="meetings-list" class="meetings-list"></div>
     </div>
   </div>
 
@@ -2372,6 +2427,6 @@
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="/app.js?v=20261209-audit-fixes"></script>
+  <script src="/app.js?v=20261212-meetings-ask"></script>
 </body>
 </html>

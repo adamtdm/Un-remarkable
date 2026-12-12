@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -11,6 +12,9 @@ from mcp.server.mcpserver.utilities.types import Image
 from rmcompanion import __version__
 from rmcompanion.config import Settings, get_settings
 from rmcompanion.editor.notebook_editor import NotebookEditor
+from rmcompanion.intelligence.ask import ask_notes as run_ask_notes
+from rmcompanion.intelligence.meetings import Segment, format_transcript_segments
+from rmcompanion.intelligence.provider import NoAIProviderError
 from rmcompanion.intelligence.task_extractor import TaskExtractor
 from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
@@ -435,5 +439,101 @@ def create_mcp_server(
             else:
                 sync_engine.spawn(sync_engine.delete_remote_document(doc_id))
         return res
+
+    @server.tool(
+        name="ask_notes",
+        description="Answer a question from the user's notes and PDFs, citing documents and pages (runs Ask).",
+    )
+    async def ask_notes(question: str) -> dict[str, Any]:
+        """Answer a question using indexed notes and PDFs.
+
+        Args:
+            question: The question to answer.
+        """
+        if not question or not question.strip():
+            raise ValueError("Question must not be empty")
+        try:
+            res = await run_ask_notes(app_db, question)
+        except NoAIProviderError as exc:
+            raise ValueError(str(exc)) from exc
+        return {
+            "answer": res["answer"],
+            "sources": [
+                {
+                    "doc_id": s["doc_id"],
+                    "name": s["title"],
+                    "page_idx": s["page_idx"],
+                    "excerpt": s["snippet"],
+                }
+                for s in res["sources"]
+            ],
+        }
+
+    @server.tool(
+        name="list_meetings",
+        description="Meetings processed by the companion, newest first.",
+    )
+    def list_meetings(limit: int = 20) -> list[dict[str, Any]]:
+        """List meetings, newest first.
+
+        Args:
+            limit: How many meetings to return (default 20).
+        """
+        out: list[dict[str, Any]] = []
+        for row in app_db.list_meetings(limit=max(1, limit)):
+            duration = 0
+            try:
+                started = datetime.fromisoformat(row["started_at"])
+                ended = datetime.fromisoformat(row["ended_at"])
+                duration = max(0, int((ended - started).total_seconds()))
+            except (TypeError, ValueError):
+                pass
+            item: dict[str, Any] = {
+                "meeting_id": row["id"],
+                "title": row["title"],
+                "started": row["started_at"],
+                "duration_seconds": duration,
+                "status": row["status"],
+                "has_ai_notes": row["status"] == "done",
+            }
+            if row.get("doc_id"):
+                item["doc_id"] = row["doc_id"]
+            out.append(item)
+        return out
+
+    @server.tool(
+        name="get_meeting",
+        description="A recorded meeting's AI notes, typed notes and transcript.",
+    )
+    def get_meeting(meeting_id: str) -> dict[str, Any]:
+        """Get full details for a meeting.
+
+        Args:
+            meeting_id: Meeting ID.
+        """
+        meeting = app_db.get_meeting(meeting_id)
+        if not meeting:
+            raise ValueError("No such meeting")
+        segments = [
+            Segment(speaker=s["speaker"], start=float(s["start"]), text=s["text"])
+            for s in (meeting.get("transcript") or [])
+            if isinstance(s, dict) and s.get("speaker") and s.get("text")
+        ]
+        result: dict[str, Any] = {
+            "meeting_id": meeting["id"],
+            "title": meeting["title"],
+            "started": meeting["started_at"],
+            "status": meeting["status"],
+            "ai_notes": meeting.get("markdown") or "",
+            "my_notes": meeting.get("notes") or "",
+            "transcript": format_transcript_segments(segments),
+        }
+        if meeting.get("summary") is not None:
+            result["summary"] = meeting["summary"]
+        if meeting.get("doc_id"):
+            result["doc_id"] = meeting["doc_id"]
+        if meeting.get("error"):
+            result["error"] = meeting["error"]
+        return result
 
     return server

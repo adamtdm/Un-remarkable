@@ -60,6 +60,12 @@ def cmd_sync(args: argparse.Namespace) -> None:
             on_doc_indexed=text_indexer.index_document,
         )
 
+        from rmcompanion.editor.notebook_editor import NotebookEditor
+        from rmcompanion.intelligence.meetings import MeetingService
+        from rmcompanion.tasks.sync_service import TaskSyncService
+
+        tasks = TaskSyncService(db, NotebookEditor(db, blob_store), engine)
+        engine.on_sync_complete = MeetingService(tasks).pick_up_pending
         try:
             res = await engine.sync_once()
             print(f"Sync result: {res}")

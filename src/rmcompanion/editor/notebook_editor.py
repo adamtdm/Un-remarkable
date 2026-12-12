@@ -378,6 +378,8 @@ class NotebookEditor:
         pages_content: list[str] | None = None,
         doc_id: str = "",
         printed_ids: list[list[str]] | None = None,
+        generated_tag: str = "",
+        replace_tag: str = "",
     ) -> dict[str, Any]:
         """Create a native reMarkable notebook with one or more pages.
 
@@ -466,11 +468,13 @@ class NotebookEditor:
             "textScale": 1,
         }
         if printed_ids is not None:
+            generated_tag = GENERATED_TASK_TAG
+        if generated_tag:
             old_tags = (self.db.get_document(doc_id) or {}).get("tags", [])
-            tags = [t for t in old_tags if not t.get("page_id") and t["tag"] != GENERATED_TASK_TAG]
-            tags.append({"tag": GENERATED_TASK_TAG, "timestamp": int(now_ms)})
+            tags = [t for t in old_tags if not t.get("page_id") and t["tag"] not in (generated_tag, replace_tag)]
+            tags.append({"tag": generated_tag, "timestamp": int(now_ms)})
             content_dict["tags"] = [{"name": t["tag"], "timestamp": t["timestamp"]} for t in tags]
-            self.db.set_document_tags(doc_id, tags)
+        if printed_ids is not None:
             # Record which task each checkbox represented in this edition.
             for pid, text, ids in zip(page_ids, contents, printed_ids, strict=True):
                 self.db.set_state(f"task_print:{doc_id}:{pid}", json.dumps({"lines": text.splitlines(), "ids": ids}))
@@ -539,6 +543,12 @@ class NotebookEditor:
         self.db.upsert_document(doc_record)
         self.db.set_document_files(doc_hash, files_meta)
         self.db.set_document_pages(doc_hash, doc_pages_meta)
+        if generated_tag:
+            if replace_tag:
+                # A rewrite can have fewer pages than the original transcript.
+                with self.db.connect() as conn:
+                    conn.execute("DELETE FROM search_index WHERE doc_id=? AND source!='title'", (doc_id,))
+            self.db.set_document_tags(doc_id, tags)
         if task_pages is not None:
             self.db.set_state(f"task_page_manifest:{doc_id}", json.dumps(manifest))
 

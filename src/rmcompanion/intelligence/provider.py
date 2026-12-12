@@ -14,6 +14,21 @@ import httpx
 logger = logging.getLogger(__name__)
 
 
+class NoAIProviderError(RuntimeError):
+    """Raised when an AI operation is requested but no AI provider is configured."""
+
+
+def parse_json_object(raw: str) -> dict[str, Any] | None:
+    """Extract a JSON object from a model reply, tolerating code fences and surrounding chatter."""
+    start, end = raw.find("{"), raw.rfind("}")
+    if 0 <= start < end:
+        with contextlib.suppress(ValueError):
+            obj = json.loads(raw[start:end + 1])
+            if isinstance(obj, dict):
+                return obj
+    return None
+
+
 class VisionProvider:
     """Dispatches vision and handwriting extraction prompts to cloud or local models."""
 
@@ -29,6 +44,39 @@ class VisionProvider:
         default_m = "gemini-flash-lite-latest" if self.provider == "gemini" else "gpt-4o-mini"
         self.model = model.strip() or default_m
         self.base_url = base_url.rstrip("/")
+
+    @property
+    def prompt_budget(self) -> int:
+        """Approximate character budget the configured provider handles comfortably."""
+        if self.provider == "gemini":
+            return 400_000
+        if self.provider in ("ollama", "local"):
+            return 12_000
+        return 300_000
+
+    async def complete_text(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        *,
+        json_mode: bool = False,
+        timeout: float = 120.0,
+    ) -> str:
+        """Send a text-only prompt to the configured provider and return the text reply."""
+        if self.provider == "gemini":
+            call = self._call_gemini
+        elif self.provider in ("openai", "ollama", "local"):
+            call = self._call_openai_compatible
+        else:
+            raise NoAIProviderError("Unsupported AI provider")
+        try:
+            text = await call(b"", prompt, system_prompt, timeout, json_mode=json_mode)
+        except (httpx.HTTPError, RuntimeError, ValueError, AttributeError, TypeError, KeyError) as exc:
+            # Provider errors can echo credentials or private input.
+            raise RuntimeError("AI request failed. Check the provider, model and API key in Settings.") from exc
+        if not text:
+            raise RuntimeError("The AI provider returned an empty response.")
+        return text
 
     async def analyze_image(
         self,
@@ -49,6 +97,8 @@ class VisionProvider:
         prompt: str,
         system_prompt: str,
         timeout: float,
+        *,
+        json_mode: bool = False,
     ) -> str:
         if not self.api_key:
             raise ValueError("Gemini API key is required")
@@ -59,7 +109,6 @@ class VisionProvider:
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
         }
-        params = {"key": self.api_key}
 
         parts: list[dict[str, Any]] = [
             {"text": f"{system_prompt}\n\n{prompt}" if system_prompt else prompt}
@@ -76,7 +125,10 @@ class VisionProvider:
         payload = {"contents": [{"parts": parts}]}
 
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(url, headers=headers, params=params, json=payload)
+            body = {**payload, "generationConfig": {"responseMimeType": "application/json"}} if json_mode else payload
+            resp = await client.post(url, headers=headers, json=body)
+            if json_mode and resp.status_code == 400:
+                resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code != 200:
                 err_detail = resp.text
                 with contextlib.suppress(ValueError):  # error body may not be JSON
@@ -96,8 +148,11 @@ class VisionProvider:
         prompt: str,
         system_prompt: str,
         timeout: float,
+        *,
+        json_mode: bool = False,
     ) -> str:
-        base = self.base_url or "https://api.openai.com"
+        default = "http://localhost:11434" if self.provider in ("ollama", "local") else "https://api.openai.com"
+        base = (self.base_url or default).removesuffix("/v1")
         url = f"{base}/v1/chat/completions"
         headers = {}
         if self.api_key:
@@ -115,7 +170,7 @@ class VisionProvider:
 
         messages.append({
             "role": "user",
-            "content": user_content,
+            "content": user_content if image_bytes else prompt,
         })
 
         payload = {
@@ -124,7 +179,10 @@ class VisionProvider:
         }
 
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.post(url, headers=headers, json=payload)
+            body = {**payload, "response_format": {"type": "json_object"}} if json_mode else payload
+            resp = await client.post(url, headers=headers, json=body)
+            if json_mode and resp.status_code in (400, 422):
+                resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise RuntimeError(f"Vision API error ({resp.status_code}): {resp.text}")
             data = resp.json()
