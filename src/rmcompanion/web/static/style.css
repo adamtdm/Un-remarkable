@@ -6895,3 +6895,82 @@ html[data-ui="mac"] .btn-select-mode[aria-pressed="true"] {
 .new-folder-field input:user-invalid {
   border-color: var(--danger);
 }
+
+/* Handwriting-to-text conversion modal */
+.handwriting-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-top: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.handwriting-scope-group {
+  display: inline-flex;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm, 6px);
+  overflow: hidden;
+  background: var(--bg-tertiary);
+}
+
+.handwriting-scope-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 0.4rem 0.85rem;
+  font-size: 0.85rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.handwriting-scope-btn.active {
+  background: var(--accent);
+  color: var(--accent-contrast, #fff);
+}
+
+.handwriting-scope-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.handwriting-lang-select {
+  width: auto;
+  min-width: 170px;
+  padding: 0.4rem 0.65rem;
+}
+
+.handwriting-status {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  min-height: 1.2rem;
+  margin-bottom: 0.4rem;
+}
+
+.handwriting-error {
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--radius-sm, 6px);
+  background: var(--danger-bg, rgba(239, 68, 68, 0.12));
+  color: var(--danger);
+  font-size: 0.85rem;
+  margin-bottom: 0.6rem;
+}
+
+.handwriting-result-textarea {
+  width: 100%;
+  min-height: 240px;
+  font-family: inherit;
+  line-height: 1.55;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.handwriting-modal-actions {
+  margin-top: 1rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}

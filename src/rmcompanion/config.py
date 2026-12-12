@@ -72,6 +72,8 @@ class Settings(BaseSettings):
         default="gemini-flash-lite-latest",
         validation_alias=AliasChoices("RMC_VISION_MODEL", "VISION_MODEL", "GEMINI_MODEL"),
     )
+    handwriting_engine: str = "remarkable"
+    handwriting_language: str = "en_US"
 
     # reMarkable Cloud endpoints (overrideable for tests or proxying)
     rm_auth_host: str = "https://webapp-prod.cloud.remarkable.engineering"

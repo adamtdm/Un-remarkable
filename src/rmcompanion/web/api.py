@@ -138,6 +138,8 @@ class VisionSettingsRequest(BaseModel):
     model: str = "gemini-flash-lite-latest"
     base_url: str = ""
     force_refresh: bool = False
+    handwriting_engine: str | None = None
+    handwriting_language: str | None = None
 
 
 class CreateNotebookRequest(BaseModel):
@@ -1158,8 +1160,10 @@ def get_router(
 
     @r.get("/settings/vision")
     def get_vision_settings() -> dict[str, Any]:
-        """Get vision provider settings with container environment fallback (API key masked)."""
+        """Get vision provider and handwriting OCR settings with container environment fallback (API key masked)."""
+        from rmcompanion.intelligence.handwriting import HANDWRITING_LANGUAGES
         from rmcompanion.intelligence.provider import get_effective_vision_config
+
         conf = get_effective_vision_config(db, settings=settings)
         key = conf.get("api_key", "")
         masked = f"{key[:4]}...{key[-4:]}" if len(key) > 8 else ("****" if key else "")
@@ -1170,11 +1174,15 @@ def get_router(
             "api_key_masked": masked,
             "api_key_source": conf.get("api_key_source", "none"),
             "base_url": conf.get("base_url", ""),
+            "handwriting_engine": conf.get("handwriting_engine", "remarkable"),
+            "handwriting_language": conf.get("handwriting_language", "en_US"),
+            "handwriting_languages": [{"code": code, "name": name} for code, name in HANDWRITING_LANGUAGES],
         }
 
     @r.post("/settings/vision")
     def save_vision_settings(payload: VisionSettingsRequest) -> dict[str, Any]:
-        """Save vision provider settings."""
+        """Save vision provider and handwriting OCR settings."""
+        from rmcompanion.intelligence.handwriting import HANDWRITING_LANGUAGES
         from rmcompanion.intelligence.provider import (
             get_effective_vision_config,
             get_vision_provider,
@@ -1182,6 +1190,13 @@ def get_router(
         effective = get_effective_vision_config(db, settings=settings)
         provider_name = payload.provider.lower().strip() or "gemini"
         base_url = _validated_base_url(payload.base_url)
+
+        hw_engine = (payload.handwriting_engine or effective["handwriting_engine"]).strip().lower()
+        hw_lang = (payload.handwriting_language or effective["handwriting_language"]).strip()
+        if hw_engine not in ("remarkable", "vision"):
+            raise HTTPException(status_code=400, detail="Choose remarkable or vision for the handwriting engine.")
+        if hw_lang not in dict(HANDWRITING_LANGUAGES):
+            raise HTTPException(status_code=400, detail="Unsupported handwriting language.")
 
         curr_raw = db.get_state("vision_settings", "")
         existing_key = ""
@@ -1203,13 +1218,21 @@ def get_router(
             "api_key": final_key,
             "model": payload.model.strip() or "gemini-flash-lite-latest",
             "base_url": base_url,
+            "handwriting_engine": hw_engine,
+            "handwriting_language": hw_lang,
         }
         db.set_state("vision_settings", json.dumps(conf))
 
         if task_extractor:
             task_extractor.vision_provider = get_vision_provider(db, settings=settings)
 
-        return {"ok": True, "provider": conf["provider"], "model": conf["model"]}
+        return {
+            "ok": True,
+            "provider": conf["provider"],
+            "model": conf["model"],
+            "handwriting_engine": conf["handwriting_engine"],
+            "handwriting_language": conf["handwriting_language"],
+        }
 
     @r.post("/settings/vision/test")
     async def test_vision_settings(payload: VisionSettingsRequest) -> dict[str, Any]:
@@ -1506,6 +1529,10 @@ def get_router(
                     await asyncio.to_thread(text_indexer.index_document, doc_id, doc_hash)
                 except Exception as e:
                     logger.warning("Error re-indexing %s during rescan: %s", doc_id, e)
+                try:
+                    await text_indexer.index_handwriting(doc_id)
+                except Exception as e:
+                    logger.warning("Error indexing handwriting for %s during rescan: %s", doc_id, e)
 
             # Warm thumbnail in authentic colors
             if exporter:

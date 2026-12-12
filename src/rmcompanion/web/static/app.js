@@ -330,6 +330,10 @@ const el = {
   settingsModal: document.getElementById("settings-view"),
   btnSettingsClose: document.getElementById("btn-settings-back"),
   settingsProvider: document.getElementById("settings-provider"),
+  settingsHandwritingEngine: document.getElementById("settings-handwriting-engine"),
+  settingsHandwritingEngineHint: document.getElementById("settings-handwriting-engine-hint"),
+  settingsHandwritingLanguageGroup: document.getElementById("settings-handwriting-language-group"),
+  settingsHandwritingLanguage: document.getElementById("settings-handwriting-language"),
   settingsModel: document.getElementById("settings-model"),
   btnRefreshModels: document.getElementById("btn-refresh-models"),
   settingsCustomModelGroup: document.getElementById("settings-custom-model-group"),
@@ -414,10 +418,25 @@ const el = {
   mdFileInput: document.getElementById("md-file-input"),
 
   btnReaderTypeToggle: document.getElementById("btn-reader-type-toggle"),
+  btnReaderConvertText: document.getElementById("btn-reader-convert-text"),
   readerTypingPane: document.getElementById("reader-typing-pane"),
   typingPaneTextarea: document.getElementById("typing-pane-textarea"),
   btnTypingDiscard: document.getElementById("btn-typing-discard"),
   btnTypingSave: document.getElementById("btn-typing-save"),
+
+  // Handwriting conversion modal elements
+  handwritingModal: document.getElementById("handwriting-modal"),
+  handwritingModalSubtitle: document.getElementById("handwriting-modal-subtitle"),
+  btnHandwritingClose: document.getElementById("btn-handwriting-close"),
+  btnHwScopePage: document.getElementById("btn-hw-scope-page"),
+  btnHwScopeAll: document.getElementById("btn-hw-scope-all"),
+  handwritingLanguageSelect: document.getElementById("handwriting-language-select"),
+  handwritingStatus: document.getElementById("handwriting-status"),
+  handwritingError: document.getElementById("handwriting-error"),
+  handwritingResultText: document.getElementById("handwriting-result-text"),
+  btnHandwritingCopy: document.getElementById("btn-handwriting-copy"),
+  btnHandwritingCancel: document.getElementById("btn-handwriting-cancel"),
+  btnHandwritingSave: document.getElementById("btn-handwriting-save"),
 
   btnSyncTasksNotebook: document.getElementById("btn-sync-tasks-notebook"),
   taskQuickAddForm: document.getElementById("task-quick-add-form"),
@@ -487,6 +506,7 @@ const el = {
   btnReaderMoreMobile: document.getElementById("btn-reader-more-mobile"),
   btnReaderFullscreenMobile: document.getElementById("btn-reader-fullscreen-mobile"),
   readerOptionsTray: document.getElementById("reader-options-tray"),
+  trayReaderConvertText: document.getElementById("tray-reader-convert-text"),
   trayReaderFullscreen: document.getElementById("tray-reader-fullscreen"),
   trayReaderFullscreenLabel: document.getElementById("tray-reader-fullscreen-label"),
   trayReaderDarkToggle: document.getElementById("tray-reader-dark-toggle"),
@@ -2932,6 +2952,10 @@ function openReaderOptionsTray() {
     const isExcluded = state.currentDoc.exclude_from_search || state.currentDoc.effective_exclude;
     el.trayReaderExcludeLabel.textContent = isExcluded ? "Include in Search" : "Exclude from Search";
   }
+  if (el.trayReaderConvertText) {
+    const isNotebook = state.currentDoc.file_type === "notebook" || !state.currentDoc.file_type;
+    el.trayReaderConvertText.style.display = isNotebook ? "flex" : "none";
+  }
 
   el.readerOptionsTray.style.display = "flex";
   requestAnimationFrame(() => {
@@ -2956,6 +2980,13 @@ if (el.btnReaderMoreMobile) {
 if (el.btnReaderTypeMobile) {
   el.btnReaderTypeMobile.addEventListener("click", () => {
     if (el.btnReaderTypeToggle) el.btnReaderTypeToggle.click();
+  });
+}
+
+if (el.trayReaderConvertText) {
+  el.trayReaderConvertText.addEventListener("click", () => {
+    closeReaderOptionsTray();
+    openHandwritingModal();
   });
 }
 
@@ -3357,6 +3388,10 @@ async function openReader(docId, initialPageIdx = null) {
     state.currentPageIdx = startingPage;
     state.currentDoc._savedPageIdx = startingPage;
     el.readerTitle.textContent = doc.visible_name;
+    if (el.btnReaderConvertText) {
+      const isNotebook = doc.file_type === "notebook" || !doc.file_type;
+      el.btnReaderConvertText.style.display = isNotebook ? "" : "none";
+    }
     updateTwoPageControls();
 
     updateReaderExclusionState();
@@ -3469,6 +3504,7 @@ el.btnReaderConvert.addEventListener("click", () => {
 
 function closeReader(updateHistory = true) {
   ++readerRequest;
+  closeHandwritingModal();
   stopScrollReader();
   pageSvgCache.clear();
   if (state.currentDoc) {
@@ -4643,6 +4679,10 @@ window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") highlightsModal.style.display = "none";
     return;
   }
+  if (el.handwritingModal && el.handwritingModal.style.display === "flex") {
+    if (e.key === "Escape") closeHandwritingModal();
+    return;
+  }
 
   if (state.currentView === "library" && el.readerView.style.display !== "flex" && !e.target.closest?.("input, textarea, select, [contenteditable]")) {
     if (e.key === "Escape" && (state.selectionMode || state.selectedDocIds.size > 0)) {
@@ -5534,11 +5574,38 @@ if (el.settingsBaseUrl) {
   });
 }
 
+function updateHandwritingEngineUi() {
+  const engine = el.settingsHandwritingEngine ? el.settingsHandwritingEngine.value : "remarkable";
+  if (el.settingsHandwritingLanguageGroup) {
+    el.settingsHandwritingLanguageGroup.style.display = engine === "remarkable" ? "block" : "none";
+  }
+  if (el.settingsHandwritingEngineHint) {
+    el.settingsHandwritingEngineHint.textContent =
+      engine === "vision"
+        ? "Sends rendered notebook pages to the Vision AI provider configured below for search indexing, handwritten * tasks, and reader conversion."
+        : "Uses reMarkable's built-in \"Convert to text\" cloud service for search indexing, handwritten * tasks, and reader conversion — no AI API key needed.";
+  }
+}
+
+if (el.settingsHandwritingEngine) {
+  el.settingsHandwritingEngine.addEventListener("change", updateHandwritingEngineUi);
+}
+
 async function loadVisionSettings() {
   try {
     const res = await fetch("/api/settings/vision");
     if (!res.ok) return;
     const conf = await res.json();
+
+    if (el.settingsHandwritingEngine) {
+      el.settingsHandwritingEngine.value = conf.handwriting_engine || "remarkable";
+    }
+    if (el.settingsHandwritingLanguage && conf.handwriting_language) {
+      el.settingsHandwritingLanguage.value = conf.handwriting_language;
+    }
+    state.handwritingEngine = conf.handwriting_engine || "remarkable";
+    state.handwritingLanguage = conf.handwriting_language || "en_US";
+    updateHandwritingEngineUi();
 
     if (el.settingsProvider) el.settingsProvider.value = conf.provider || "gemini";
     if (el.settingsBaseUrl) el.settingsBaseUrl.value = conf.base_url || "";
@@ -5561,7 +5628,10 @@ async function loadVisionSettings() {
           el.settingsApiKey.placeholder = "Key is set (enter new key to replace)...";
         }
       } else {
-        el.settingsKeyStatus.textContent = "No API key configured (cloud handwriting OCR inactive)";
+        el.settingsKeyStatus.textContent =
+          (conf.handwriting_engine || "remarkable") === "remarkable"
+            ? "No Vision AI key (not needed for reMarkable handwriting engine)"
+            : "No API key configured (Vision AI handwriting OCR inactive)";
         el.settingsKeyStatus.style.color = "var(--text-muted)";
       }
     }
@@ -5577,6 +5647,8 @@ if (el.btnSettingsSave) {
       model: getEffectiveModel() || "gemini-flash-lite-latest",
       api_key: el.settingsApiKey ? el.settingsApiKey.value.trim() : "",
       base_url: el.settingsBaseUrl ? el.settingsBaseUrl.value.trim() : "",
+      handwriting_engine: el.settingsHandwritingEngine ? el.settingsHandwritingEngine.value : "remarkable",
+      handwriting_language: el.settingsHandwritingLanguage ? el.settingsHandwritingLanguage.value : "en_US",
     };
 
     try {
@@ -6466,6 +6538,244 @@ if (el.btnImportFileTrigger && el.mdFileInput) {
       }
     };
     reader.readAsText(file);
+  });
+}
+
+// --- Reader Handwriting Conversion Modal ---
+let handwritingScope = "page";
+let handwritingRequestSeq = 0;
+
+function updateHandwritingActionButtons() {
+  const hasText = Boolean(el.handwritingResultText && el.handwritingResultText.value.trim());
+  const busy = Boolean(el.btnHwScopePage && el.btnHwScopePage.disabled);
+  if (el.btnHandwritingCopy) el.btnHandwritingCopy.disabled = !hasText || busy;
+  if (el.btnHandwritingSave) el.btnHandwritingSave.disabled = !hasText || busy;
+}
+
+function setHandwritingScope(scope) {
+  handwritingScope = scope === "all" ? "all" : "page";
+  if (el.btnHwScopePage) {
+    el.btnHwScopePage.classList.toggle("active", handwritingScope === "page");
+    el.btnHwScopePage.setAttribute("aria-pressed", handwritingScope === "page" ? "true" : "false");
+  }
+  if (el.btnHwScopeAll) {
+    el.btnHwScopeAll.classList.toggle("active", handwritingScope === "all");
+    el.btnHwScopeAll.setAttribute("aria-pressed", handwritingScope === "all" ? "true" : "false");
+  }
+}
+
+function closeHandwritingModal() {
+  handwritingRequestSeq += 1;
+  if (el.handwritingModal) {
+    el.handwritingModal.style.display = "none";
+  }
+}
+
+async function runHandwritingConversion() {
+  if (!state.currentDoc || !el.handwritingModal) return;
+  const seq = ++handwritingRequestSeq;
+  const docId = state.currentDoc.id;
+  const pageIdx = state.currentPageIdx || 0;
+  const isAll = handwritingScope === "all";
+  const lang = el.handwritingLanguageSelect ? el.handwritingLanguageSelect.value : (state.handwritingLanguage || "en_US");
+
+  if (el.handwritingError) {
+    el.handwritingError.style.display = "none";
+    el.handwritingError.textContent = "";
+  }
+  if (el.handwritingStatus) {
+    el.handwritingStatus.textContent = isAll ? "Converting whole notebook…" : `Converting page ${pageIdx + 1}…`;
+  }
+  if (el.btnHwScopePage) el.btnHwScopePage.disabled = true;
+  if (el.btnHwScopeAll) el.btnHwScopeAll.disabled = true;
+  if (el.handwritingLanguageSelect) el.handwritingLanguageSelect.disabled = true;
+  if (el.btnHandwritingCopy) el.btnHandwritingCopy.textContent = "Copy";
+  updateHandwritingActionButtons();
+
+  try {
+    const url = `/api/documents/${encodeURIComponent(docId)}/pages/${pageIdx}/handwriting${isAll ? "?all=1" : ""}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language: lang }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (seq !== handwritingRequestSeq) return;
+
+    if (!res.ok) {
+      if (el.handwritingError) {
+        el.handwritingError.textContent = data.detail || `Conversion failed (${res.status})`;
+        el.handwritingError.style.display = "block";
+      }
+      if (el.handwritingStatus) el.handwritingStatus.textContent = "";
+      return;
+    }
+
+    if (isAll) {
+      const pages = Array.isArray(data.pages) ? data.pages : [];
+      const nonEmpty = pages.filter((p) => (p.text || "").trim());
+      const formatted = nonEmpty
+        .map((p) => `## Page ${(p.page_idx || 0) + 1}\n${p.text.trim()}`)
+        .join("\n\n---\n\n");
+      if (el.handwritingResultText) el.handwritingResultText.value = formatted;
+      if (el.handwritingStatus) {
+        el.handwritingStatus.textContent = nonEmpty.length
+          ? `Converted ${nonEmpty.length} of ${pages.length} page${pages.length === 1 ? "" : "s"}.`
+          : "No handwriting found in this notebook.";
+      }
+    } else {
+      const text = data.text || "";
+      if (el.handwritingResultText) el.handwritingResultText.value = text;
+      if (el.handwritingStatus) {
+        const engineLabel = data.engine === "vision" ? "Vision AI" : "reMarkable";
+        el.handwritingStatus.textContent = text.trim()
+          ? `Converted with ${engineLabel}.`
+          : "No handwriting found on this page.";
+      }
+    }
+  } catch (err) {
+    if (seq !== handwritingRequestSeq) return;
+    if (el.handwritingError) {
+      el.handwritingError.textContent = `Conversion error: ${err.message}`;
+      el.handwritingError.style.display = "block";
+    }
+    if (el.handwritingStatus) el.handwritingStatus.textContent = "";
+  } finally {
+    if (seq === handwritingRequestSeq) {
+      if (el.btnHwScopePage) el.btnHwScopePage.disabled = false;
+      if (el.btnHwScopeAll) el.btnHwScopeAll.disabled = false;
+      if (el.handwritingLanguageSelect) el.handwritingLanguageSelect.disabled = false;
+      updateHandwritingActionButtons();
+    }
+  }
+}
+
+async function openHandwritingModal() {
+  if (!state.currentDoc || !el.handwritingModal) return;
+  if (!state.handwritingLanguage || !state.handwritingEngine) {
+    try {
+      const res = await fetch("/api/settings/vision");
+      if (res.ok) {
+        const conf = await res.json();
+        state.handwritingEngine = conf.handwriting_engine || "remarkable";
+        state.handwritingLanguage = conf.handwriting_language || "en_US";
+      }
+    } catch (_) {
+      state.handwritingEngine = state.handwritingEngine || "remarkable";
+      state.handwritingLanguage = state.handwritingLanguage || "en_US";
+    }
+  }
+  const pageNum = (state.currentPageIdx || 0) + 1;
+  if (el.handwritingModalSubtitle) {
+    el.handwritingModalSubtitle.textContent = state.currentDoc.visible_name || "Notebook";
+  }
+  if (el.btnHwScopePage) {
+    el.btnHwScopePage.textContent = `This page (${pageNum})`;
+  }
+  if (el.handwritingLanguageSelect) {
+    if (state.handwritingLanguage) {
+      el.handwritingLanguageSelect.value = state.handwritingLanguage;
+    }
+    el.handwritingLanguageSelect.style.display = state.handwritingEngine === "vision" ? "none" : "";
+  }
+  if (el.handwritingResultText) {
+    el.handwritingResultText.value = "";
+  }
+  setHandwritingScope("page");
+  el.handwritingModal.style.display = "flex";
+  runHandwritingConversion();
+}
+
+if (el.btnReaderConvertText) {
+  el.btnReaderConvertText.addEventListener("click", openHandwritingModal);
+}
+if (el.btnHandwritingClose) {
+  el.btnHandwritingClose.addEventListener("click", closeHandwritingModal);
+}
+if (el.btnHandwritingCancel) {
+  el.btnHandwritingCancel.addEventListener("click", closeHandwritingModal);
+}
+if (el.handwritingModal) {
+  el.handwritingModal.addEventListener("click", (e) => {
+    if (e.target === el.handwritingModal) closeHandwritingModal();
+  });
+}
+if (el.btnHwScopePage) {
+  el.btnHwScopePage.addEventListener("click", () => {
+    if (handwritingScope !== "page") {
+      setHandwritingScope("page");
+      runHandwritingConversion();
+    }
+  });
+}
+if (el.btnHwScopeAll) {
+  el.btnHwScopeAll.addEventListener("click", () => {
+    if (handwritingScope !== "all") {
+      setHandwritingScope("all");
+      runHandwritingConversion();
+    }
+  });
+}
+if (el.handwritingLanguageSelect) {
+  el.handwritingLanguageSelect.addEventListener("change", () => {
+    runHandwritingConversion();
+  });
+}
+if (el.handwritingResultText) {
+  el.handwritingResultText.addEventListener("input", () => {
+    if (el.btnHandwritingCopy) el.btnHandwritingCopy.textContent = "Copy";
+    updateHandwritingActionButtons();
+  });
+}
+if (el.btnHandwritingCopy) {
+  el.btnHandwritingCopy.addEventListener("click", async () => {
+    const text = el.handwritingResultText ? el.handwritingResultText.value : "";
+    if (!text.trim()) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      el.handwritingResultText.select();
+      document.execCommand("copy");
+    }
+    el.btnHandwritingCopy.textContent = "Copied";
+    showToast("Converted text copied to clipboard", "success");
+  });
+}
+if (el.btnHandwritingSave) {
+  el.btnHandwritingSave.addEventListener("click", async () => {
+    if (!state.currentDoc || !el.handwritingResultText) return;
+    const text = el.handwritingResultText.value.trim();
+    if (!text) return;
+    const title = `${state.currentDoc.visible_name || "Notebook"} (text)`;
+    const parentId = state.currentDoc.parent_id || "";
+    el.btnHandwritingSave.disabled = true;
+    el.btnHandwritingSave.textContent = "Saving…";
+    try {
+      const res = await fetch("/api/documents/import-markdown", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, markdown: text, parent_id: parentId }),
+      });
+      if (res.ok) {
+        closeHandwritingModal();
+        showToast(`Saved "${title}" as a typed notebook`, "success");
+        await fetchDocuments();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        if (el.handwritingError) {
+          el.handwritingError.textContent = data.detail || "Failed to save typed notebook";
+          el.handwritingError.style.display = "block";
+        }
+      }
+    } catch (err) {
+      if (el.handwritingError) {
+        el.handwritingError.textContent = `Save error: ${err.message}`;
+        el.handwritingError.style.display = "block";
+      }
+    } finally {
+      el.btnHandwritingSave.textContent = "Save as typed notebook";
+      updateHandwritingActionButtons();
+    }
   });
 }
 

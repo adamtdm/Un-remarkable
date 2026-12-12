@@ -245,12 +245,17 @@ def get_effective_vision_config(db: Any = None, settings: Any = None) -> dict[st
     default_model = "gemini-flash-lite-latest" if provider == "gemini" else "gpt-4o-mini"
     model = db_conf.get("model", "").strip() or app_settings.vision_model.strip() or default_model
 
+    engine = (db_conf.get("handwriting_engine") or app_settings.handwriting_engine).strip().lower()
+    language = (db_conf.get("handwriting_language") or app_settings.handwriting_language).strip()
+
     return {
         "provider": provider,
         "api_key": api_key,
         "api_key_source": api_key_source,
         "model": model,
         "base_url": base_url,
+        "handwriting_engine": "vision" if engine == "vision" else "remarkable",
+        "handwriting_language": language or "en_US",
     }
 
 
