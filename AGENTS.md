@@ -1,13 +1,13 @@
 # Un-remarkable (remarkable)
 
-Self-hosted cloud companion, dark mode web reader, and optimization engine for reMarkable devices (Paper Pro, RM2, RM1).
+Self-hosted companion for reMarkable tablets (Paper Pro, RM2, RM1): cloud mirror, web reader, search, Tasks notebook, deliveries and MCP server.
 See [README.md](README.md) for full architecture and user docs.
 
 ## Tech Stack & Architecture
 - **Backend**: Python 3.11+, FastAPI / Uvicorn, asyncio
-- **Sync Engine**: `sync15` WebSocket & REST sync with official reMarkable cloud (`internal.cloud.remarkable.com`)
+- **Sync Engine**: `sync15` REST sync with official reMarkable cloud (`internal.cloud.remarkable.com`)
 - **Storage**: Content-addressed SHA-256 blob storage (`./data/blobs/`) and SQLite with FTS5 search
-- **Document Engine**: PyMuPDF (`fitz`), OKLCH perceptual dark mode vector SVG renderer, native `.rm` v6 binary stroke parser
+- **Document Engine**: PyMuPDF (`fitz`), vector SVG renderer with a dark-mode palette, native `.rm` v6 binary stroke parser
 - **AI Integration**: Native Model Context Protocol (MCP) server running on `/mcp` and stdio
 - **Deployment**: Docker / Docker Compose (`docker compose up -d`)
 

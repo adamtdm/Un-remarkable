@@ -844,9 +844,12 @@ class SyncEngine:
                             if 0 <= page_idx < len(active_c_pages):
                                 cp = active_c_pages[page_idx]
                                 page_id = cp.get("id", "")
-                        elif "pages" in content_dict and isinstance(content_dict["pages"], list):
-                            if 0 <= page_idx < len(content_dict["pages"]):
-                                page_id = str(content_dict["pages"][page_idx])
+                        elif (
+                            "pages" in content_dict
+                            and isinstance(content_dict["pages"], list)
+                            and 0 <= page_idx < len(content_dict["pages"])
+                        ):
+                            page_id = str(content_dict["pages"][page_idx])
 
                         if "cPages" in content_dict and isinstance(content_dict["cPages"], dict) and page_id:
                             if "lastOpened" not in content_dict["cPages"] or not isinstance(content_dict["cPages"]["lastOpened"], dict):
