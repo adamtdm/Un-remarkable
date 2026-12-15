@@ -61,6 +61,16 @@ CREATE TABLE IF NOT EXISTS documents (
     updated_at REAL NOT NULL
 );
 
+-- A tablet trashes a folder by changing only its own parent. UNION also
+-- terminates if a corrupt library contains a cycle.
+CREATE VIEW IF NOT EXISTS trashed_documents AS
+WITH RECURSIVE trash(id) AS (
+    SELECT id FROM documents WHERE parent_id = 'trash'
+    UNION
+    SELECT d.id FROM documents d JOIN trash t ON d.parent_id = t.id
+)
+SELECT id FROM trash;
+
 CREATE TABLE IF NOT EXISTS document_versions (
     doc_id TEXT NOT NULL,
     doc_hash TEXT NOT NULL,
@@ -103,6 +113,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
     source,      -- 'title', 'tag', 'typed_text', 'highlight', 'pdf_text'
     content,
     tokenize = 'porter unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS meetings (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'processing',
+    summary TEXT,
+    markdown TEXT,
+    doc_id TEXT,
+    error TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -302,6 +325,15 @@ class Database:
         doc_id = doc_data["id"]
         doc_hash = doc_data.get("doc_hash", "")
         with self.connect() as conn:
+            if doc_data.get("parent_id") == "trash":
+                # Preserve the last live parent on both local deletes and incoming tablet moves.
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO sync_state (key, value, updated_at)
+                    SELECT ?, parent_id, ? FROM documents WHERE id = ? AND parent_id != 'trash'
+                    """,
+                    (f"trash_prev_parent:{doc_id}", now, doc_id),
+                )
             conn.execute(
                 """
                 INSERT INTO documents (
@@ -459,6 +491,7 @@ class Database:
         parent_id: str | None = None,
         include_deleted: bool = False,
         file_type: str | None = None,
+        pinned: bool | None = None,
     ) -> list[dict[str, Any]]:
         query = """
         SELECT d.*, COALESCE(df.total_size, 0) AS total_size
@@ -475,6 +508,12 @@ class Database:
 
         if not include_deleted:
             query += " AND d.deleted = 0"
+            if parent_id != "trash":
+                query += " AND d.id NOT IN trashed_documents"
+
+        if pinned is not None:
+            query += " AND d.pinned = ?"
+            params.append(pinned)
 
         if parent_id is not None:
             query += " AND d.parent_id = ?"
@@ -633,7 +672,7 @@ class Database:
         """Get all non-deleted folders with hierarchical path, depth, and child counts."""
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT id, visible_name, parent_id, last_modified, exclude_from_search FROM documents WHERE type = 'CollectionType' AND deleted = 0"
+                "SELECT id, visible_name, parent_id, last_modified, exclude_from_search FROM documents WHERE type = 'CollectionType' AND deleted = 0 AND id NOT IN trashed_documents"
             ).fetchall()
 
         folder_map = {r["id"]: dict(r) for r in rows}
@@ -680,30 +719,6 @@ class Database:
                 "UPDATE documents SET parent_id = ?, updated_at = ? WHERE id = ?",
                 (new_parent_id, now, doc_id),
             )
-
-    def soft_delete_document(self, doc_id: str) -> list[str]:
-        """Mark document and all its descendants as deleted. Purges search index and tasks."""
-        row = self.get_document(doc_id)
-        if not row:
-            return []
-
-        affected_ids = [doc_id]
-        if row.get("type") == "CollectionType":
-            descendants = self.get_descendant_ids(doc_id)
-            affected_ids.extend(descendants)
-
-        now = time.time()
-        placeholders = ",".join("?" for _ in affected_ids)
-        with self.connect() as conn:
-            conn.execute(
-                f"UPDATE documents SET deleted = 1, updated_at = ? WHERE id IN ({placeholders})",
-                [now, *affected_ids],
-            )
-            conn.execute(
-                f"DELETE FROM search_index WHERE doc_id IN ({placeholders})",
-                affected_ids,
-            )
-        return affected_ids
 
     def set_exclude_from_search(self, doc_id: str, exclude: bool) -> list[str]:
         """Toggle exclusion for a document or folder. Recursively excludes all descendants. Purges non-title search index entries if excluded."""
@@ -812,7 +827,7 @@ class Database:
             d.exclude_from_search
         FROM search_index s
         JOIN documents d ON s.doc_id = d.id
-        WHERE search_index MATCH ? AND d.deleted = 0 {note_filter} {exclude_filter}
+        WHERE search_index MATCH ? AND d.deleted = 0 AND d.id NOT IN trashed_documents {note_filter} {exclude_filter}
         ORDER BY rank
         LIMIT ?
         """
@@ -837,7 +852,7 @@ class Database:
                         d.exclude_from_search
                     FROM search_index s
                     JOIN documents d ON s.doc_id = d.id
-                    WHERE s.content LIKE ? AND d.deleted = 0 {note_filter} {exclude_filter}
+                    WHERE s.content LIKE ? AND d.deleted = 0 AND d.id NOT IN trashed_documents {note_filter} {exclude_filter}
                     LIMIT ?
                     """,
                     (f"%{clean_query}%", fetch_limit),
@@ -852,6 +867,119 @@ class Database:
                     and (r["doc_id"] not in excluded_ids or r.get("source") == "title")
                 ]
             return results[:limit]
+
+    def ask_passages(self, words: list[str], doc_ids: list[str] | None) -> list[dict[str, Any]]:
+        """Rank matches in page bodies only. Excluded titles must never become AI sources."""
+        if not words or doc_ids == []:
+            return []
+        query = "content : (" + " OR ".join(f'"{word}"*' for word in words) + ")"
+        excluded = self.get_all_excluded_ids()
+        doc_ids_json = json.dumps(doc_ids or [])
+        with self.connect() as conn:
+            rows = conn.execute("""
+                SELECT s.doc_id, d.visible_name AS title, s.page_idx,
+                       snippet(search_index, 3, '', '', '…', 64) AS snippet
+                FROM search_index s JOIN documents d ON d.id=s.doc_id
+                WHERE search_index MATCH ? AND d.deleted=0 AND d.parent_id!='trash'
+                  AND d.type='DocumentType' AND d.exclude_from_search=0
+                  AND s.source NOT IN ('title','tag') AND s.page_idx >= 0
+                  AND (? IS NULL OR s.doc_id IN (SELECT value FROM json_each(?)))
+                ORDER BY rank
+            """, (query, None if doc_ids is None else 1, doc_ids_json))
+            passages = []
+            seen = set()
+            for row in rows:
+                page = (row["doc_id"], row["page_idx"])
+                if row["doc_id"] in excluded or page in seen:
+                    continue
+                seen.add(page)
+                passages.append({**row, "snippet": row["snippet"][:900]})
+                if len(passages) == 8:
+                    return passages
+            # Also include the opening page of non-excluded documents whose title matches the question.
+            title_rows = conn.execute("""
+                SELECT s.doc_id, d.visible_name AS title
+                FROM search_index s JOIN documents d ON d.id=s.doc_id
+                WHERE search_index MATCH ? AND d.deleted=0 AND d.parent_id!='trash'
+                  AND d.type='DocumentType' AND d.exclude_from_search=0
+                  AND s.source = 'title'
+                  AND (? IS NULL OR s.doc_id IN (SELECT value FROM json_each(?)))
+                ORDER BY rank
+                LIMIT 4
+            """, (query, None if doc_ids is None else 1, doc_ids_json)).fetchall()
+            for trow in title_rows:
+                tid = trow["doc_id"]
+                if tid in excluded:
+                    continue
+                body = conn.execute("""
+                    SELECT page_idx, substr(content, 1, 900) AS snippet
+                    FROM search_index
+                    WHERE doc_id=? AND source NOT IN ('title','tag') AND page_idx >= 0
+                    ORDER BY page_idx ASC LIMIT 1
+                """, (tid,)).fetchone()
+                if body and (tid, body["page_idx"]) not in seen:
+                    seen.add((tid, body["page_idx"]))
+                    passages.append({
+                        "doc_id": tid,
+                        "title": trow["title"],
+                        "page_idx": body["page_idx"],
+                        "snippet": body["snippet"],
+                    })
+                    if len(passages) == 8:
+                        break
+            return passages
+
+    def linked_text(self, doc_id: str) -> str:
+        if self.is_excluded_from_search(doc_id):
+            return ""
+        with self.connect() as conn:
+            rows = conn.execute("""
+                SELECT substr(s.content, 1, 6000) FROM search_index s JOIN documents d ON d.id=s.doc_id
+                WHERE s.doc_id=? AND s.source NOT IN ('title','tag') AND d.deleted=0
+                  AND d.parent_id!='trash' ORDER BY s.page_idx
+            """, (doc_id,))
+            text = ""
+            for row in rows:
+                text += row[0] + "\n"
+                if len(text) >= 6000:
+                    break
+            return text[:6000].strip()
+
+    def claim_meeting(self, payload: dict[str, Any]) -> bool:
+        """Only the winner of a concurrent POST/sync may generate notes or capture tasks."""
+        with self.connect() as conn:
+            return conn.execute("""
+                INSERT INTO meetings (id, title, started_at, ended_at, payload)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
+            """, (payload["id"], payload["title"], payload["started_at"], payload["ended_at"],
+                  json.dumps(payload))).rowcount == 1
+
+    def get_meeting(self, meeting_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM meetings WHERE id=?", (meeting_id,)).fetchone()
+        if not row:
+            return None
+        meeting = {k: v for k, v in dict(row).items() if v is not None}
+        meeting.update(json.loads(meeting.pop("payload")))
+        if "summary" in meeting:
+            meeting["summary"] = json.loads(meeting["summary"])
+        return meeting
+
+    def list_meetings(self, limit: int = -1) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("""
+                SELECT id, title, started_at, ended_at, status, doc_id FROM meetings
+                ORDER BY julianday(started_at) DESC, rowid DESC LIMIT ?
+            """, (limit,))
+            return [dict(row) for row in rows]
+
+    def finish_meeting(self, meeting_id: str, *, summary: dict[str, Any] | None = None,
+                       markdown: str | None = None, doc_id: str | None = None, error: str | None = None) -> None:
+        with self.connect() as conn:
+            conn.execute("""
+                UPDATE meetings SET status=?, summary=?, markdown=?, doc_id=?, error=? WHERE id=?
+            """, ("failed" if error else "done", json.dumps(summary) if summary else None,
+                  markdown, doc_id, error, meeting_id))
 
     # --- Task Consolidation ---
 
@@ -977,7 +1105,7 @@ class Database:
         FROM tasks t
         LEFT JOIN documents d ON t.doc_id = d.id
         WHERE t.external_provider = ? AND t.external_list_id = ?
-          AND (d.deleted IS NULL OR d.deleted = 0)
+          AND (d.deleted IS NULL OR (d.deleted = 0 AND d.id NOT IN trashed_documents))
         """
         params: list[Any] = [provider, list_id]
         if status:
@@ -1023,7 +1151,7 @@ class Database:
                 WHERE (t.status = 'open' OR t.create_attempt_at IS NOT NULL)
                   AND COALESCE(t.sync_source, 'remarkable') = 'remarkable'
                   AND COALESCE(t.external_id, '') = ''
-                  AND (d.deleted IS NULL OR d.deleted = 0)
+                  AND (d.deleted IS NULL OR (d.deleted = 0 AND d.id NOT IN trashed_documents))
                 ORDER BY t.created_at ASC
                 """
             ).fetchall()
@@ -1105,7 +1233,7 @@ class Database:
         SELECT t.*, d.visible_name AS doc_name, d.parent_id, d.exclude_from_search AS doc_excluded, d.deleted AS doc_deleted
         FROM tasks t
         LEFT JOIN documents d ON t.doc_id = d.id
-        WHERE (t.external_id != '' OR d.deleted IS NULL OR d.deleted = 0)
+        WHERE (t.external_id != '' OR d.deleted IS NULL OR (d.deleted = 0 AND d.id NOT IN trashed_documents))
         """
         params: list[Any] = []
         if status:

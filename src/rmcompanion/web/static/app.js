@@ -1,5 +1,87 @@
 // reMarkable Companion Web UI Client
 
+// --- Global 401 API Token Prompt & Retry ---
+if (typeof window !== "undefined" && typeof window.fetch === "function") {
+  const _nativeFetch = window.fetch.bind(window);
+  let _apiTokenPromptPromise = null;
+
+  function requestApiTokenSession() {
+    if (_apiTokenPromptPromise) return _apiTokenPromptPromise;
+    _apiTokenPromptPromise = new Promise((resolve) => {
+      const modal = document.getElementById("api-token-modal");
+      const form = document.getElementById("api-token-form");
+      const input = document.getElementById("api-token-input");
+      const errEl = document.getElementById("api-token-error");
+      const submitBtn = document.getElementById("btn-api-token-submit");
+      if (!modal || !form || !input) {
+        _apiTokenPromptPromise = null;
+        resolve(false);
+        return;
+      }
+      input.value = "";
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.style.display = "none";
+      }
+      modal.style.display = "flex";
+      setTimeout(() => input.focus(), 30);
+
+      async function onSubmit(e) {
+        e.preventDefault();
+        const token = input.value.trim();
+        if (!token) return;
+        if (submitBtn) submitBtn.disabled = true;
+        if (errEl) {
+          errEl.textContent = "";
+          errEl.style.display = "none";
+        }
+        try {
+          const res = await _nativeFetch("/api/auth/session", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token }),
+          });
+          if (res.ok) {
+            form.removeEventListener("submit", onSubmit);
+            modal.style.display = "none";
+            input.value = "";
+            _apiTokenPromptPromise = null;
+            resolve(true);
+            if (typeof fetchStatus === "function") fetchStatus();
+            return;
+          }
+          const data = await res.json().catch(() => ({}));
+          if (errEl) {
+            errEl.textContent = data.detail || "Invalid token";
+            errEl.style.display = "block";
+          }
+          input.select();
+        } catch (_) {
+          if (errEl) {
+            errEl.textContent = "Could not reach server";
+            errEl.style.display = "block";
+          }
+        } finally {
+          if (submitBtn) submitBtn.disabled = false;
+        }
+      }
+
+      form.addEventListener("submit", onSubmit);
+    });
+    return _apiTokenPromptPromise;
+  }
+
+  window.fetch = async function wrappedFetch(input, init) {
+    const res = await _nativeFetch(input, init);
+    if (res.status !== 401) return res;
+    const urlStr = typeof input === "string" ? input : (input && input.url ? input.url : String(input));
+    if (urlStr.includes("/api/auth/session")) return res;
+    const unlocked = await requestApiTokenSession();
+    if (!unlocked) return res;
+    return _nativeFetch(input, init);
+  };
+}
+
 const state = {
   currentFolder: "",
   folderPath: [{ id: "", name: "Home" }],
@@ -8,6 +90,10 @@ const state = {
   currentPageIdx: 0,
   pageDarkMode: true,
   fitMode: "fit-page",
+  epubMode: false,
+  epubManifest: null,
+  epubChapterIdx: 0,
+  epubFontScale: Math.min(2.0, Math.max(0.7, Number(localStorage.getItem("rmc_epub_font_scale")) || 1.0)),
   pageTurnMode: localStorage.getItem("rmc_page_turn_mode") || "both",
   appTheme: localStorage.getItem("rmc_theme") || "dark",
   themePreference: localStorage.getItem("rmc_theme_pref") || "auto",
@@ -80,6 +166,10 @@ const ICONS = {
   theme: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"></path></svg>`,
   grid: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>`,
   list: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>`,
+  star: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>`,
+  starFilled: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg>`,
+  rename: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>`,
+  restore: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>`,
 };
 
 // --- Sleek Scandinavian Toast Notification System ---
@@ -249,6 +339,8 @@ const el = {
   readerTitle: document.getElementById("reader-title"),
   readerPageIndicator: document.getElementById("reader-page-indicator"),
   readerPageDisplay: document.getElementById("reader-page-display"),
+  readerPageLabel: document.getElementById("reader-page-label"),
+  readerPageLabelEdit: document.getElementById("reader-page-label-edit"),
   readerPageCurrent: document.getElementById("reader-page-current"),
   readerPageTotal: document.getElementById("reader-page-total"),
   readerPageJumpForm: document.getElementById("reader-page-jump-form"),
@@ -284,6 +376,13 @@ const el = {
   readerMoreMenuDesktop: document.getElementById("reader-more-menu-desktop"),
   btnReaderOpenTab: document.getElementById("btn-reader-open-tab"),
   readerCanvasWrapper: document.getElementById("reader-canvas-wrapper"),
+  readerEpubWrapper: document.getElementById("reader-epub-wrapper"),
+  readerEpubFrame: document.getElementById("reader-epub-frame"),
+  epubFontControls: document.getElementById("epub-font-controls"),
+  btnEpubFontDown: document.getElementById("btn-epub-font-down"),
+  btnEpubFontUp: document.getElementById("btn-epub-font-up"),
+  epubFontScaleLabel: document.getElementById("epub-font-scale-label"),
+  btnEpubLayoutToggle: document.getElementById("btn-epub-layout-toggle"),
   readerContent: document.getElementById("reader-content"),
   readerClickZones: document.getElementById("reader-click-zones"),
   zonePrev: document.getElementById("zone-prev"),
@@ -330,6 +429,10 @@ const el = {
   settingsModal: document.getElementById("settings-view"),
   btnSettingsClose: document.getElementById("btn-settings-back"),
   settingsProvider: document.getElementById("settings-provider"),
+  settingsHandwritingEngine: document.getElementById("settings-handwriting-engine"),
+  settingsHandwritingEngineHint: document.getElementById("settings-handwriting-engine-hint"),
+  settingsHandwritingLanguageGroup: document.getElementById("settings-handwriting-language-group"),
+  settingsHandwritingLanguage: document.getElementById("settings-handwriting-language"),
   settingsModel: document.getElementById("settings-model"),
   btnRefreshModels: document.getElementById("btn-refresh-models"),
   settingsCustomModelGroup: document.getElementById("settings-custom-model-group"),
@@ -414,10 +517,25 @@ const el = {
   mdFileInput: document.getElementById("md-file-input"),
 
   btnReaderTypeToggle: document.getElementById("btn-reader-type-toggle"),
+  btnReaderConvertText: document.getElementById("btn-reader-convert-text"),
   readerTypingPane: document.getElementById("reader-typing-pane"),
   typingPaneTextarea: document.getElementById("typing-pane-textarea"),
   btnTypingDiscard: document.getElementById("btn-typing-discard"),
   btnTypingSave: document.getElementById("btn-typing-save"),
+
+  // Handwriting conversion modal elements
+  handwritingModal: document.getElementById("handwriting-modal"),
+  handwritingModalSubtitle: document.getElementById("handwriting-modal-subtitle"),
+  btnHandwritingClose: document.getElementById("btn-handwriting-close"),
+  btnHwScopePage: document.getElementById("btn-hw-scope-page"),
+  btnHwScopeAll: document.getElementById("btn-hw-scope-all"),
+  handwritingLanguageSelect: document.getElementById("handwriting-language-select"),
+  handwritingStatus: document.getElementById("handwriting-status"),
+  handwritingError: document.getElementById("handwriting-error"),
+  handwritingResultText: document.getElementById("handwriting-result-text"),
+  btnHandwritingCopy: document.getElementById("btn-handwriting-copy"),
+  btnHandwritingCancel: document.getElementById("btn-handwriting-cancel"),
+  btnHandwritingSave: document.getElementById("btn-handwriting-save"),
 
   btnSyncTasksNotebook: document.getElementById("btn-sync-tasks-notebook"),
   taskQuickAddForm: document.getElementById("task-quick-add-form"),
@@ -442,8 +560,32 @@ const el = {
   trayBtnNewSubfolder: document.getElementById("tray-btn-new-subfolder"),
   trayBtnMove: document.getElementById("tray-btn-move"),
   trayBtnSelect: document.getElementById("tray-btn-select"),
+  trayBtnFavourite: document.getElementById("tray-btn-favourite"),
+  trayIconFavourite: document.getElementById("tray-icon-favourite"),
+  trayLabelFavourite: document.getElementById("tray-label-favourite"),
+  trayDescFavourite: document.getElementById("tray-desc-favourite"),
+  trayBtnRename: document.getElementById("tray-btn-rename"),
+  trayBtnRestore: document.getElementById("tray-btn-restore"),
   trayBtnDelete: document.getElementById("tray-btn-delete"),
   trayBtnCancel: document.getElementById("tray-btn-cancel"),
+
+  // Rename modal & Security settings elements
+  renameDocModal: document.getElementById("rename-doc-modal"),
+  renameModalTitle: document.getElementById("rename-modal-title"),
+  btnRenameDocClose: document.getElementById("btn-rename-doc-close"),
+  btnRenameDocCancel: document.getElementById("btn-rename-doc-cancel"),
+  btnRenameDocSubmit: document.getElementById("btn-rename-doc-submit"),
+  formRenameDoc: document.getElementById("form-rename-doc"),
+  inputRenameDocName: document.getElementById("input-rename-doc-name"),
+  renameDocError: document.getElementById("rename-doc-error"),
+
+  securityTokenStatus: document.getElementById("security-token-status"),
+  btnSecurityGenerateToken: document.getElementById("btn-security-generate-token"),
+  btnSecurityClearToken: document.getElementById("btn-security-clear-token"),
+  securityTokenReveal: document.getElementById("security-token-reveal"),
+  securityTokenValue: document.getElementById("security-token-value"),
+  btnSecurityCopyToken: document.getElementById("btn-security-copy-token"),
+  btnSecurityDismissToken: document.getElementById("btn-security-dismiss-token"),
 
   // Folder management & bulk selection elements
   newFolderModal: document.getElementById("new-folder-modal"),
@@ -487,8 +629,15 @@ const el = {
   btnReaderMoreMobile: document.getElementById("btn-reader-more-mobile"),
   btnReaderFullscreenMobile: document.getElementById("btn-reader-fullscreen-mobile"),
   readerOptionsTray: document.getElementById("reader-options-tray"),
+  trayReaderConvertText: document.getElementById("tray-reader-convert-text"),
   trayReaderFullscreen: document.getElementById("tray-reader-fullscreen"),
   trayReaderFullscreenLabel: document.getElementById("tray-reader-fullscreen-label"),
+  trayReaderEpubLayout: document.getElementById("tray-reader-epub-layout"),
+  trayReaderEpubLayoutLabel: document.getElementById("tray-reader-epub-layout-label"),
+  trayReaderEpubFont: document.getElementById("tray-reader-epub-font"),
+  trayReaderEpubFontDown: document.getElementById("tray-reader-epub-font-down"),
+  trayReaderEpubFontUp: document.getElementById("tray-reader-epub-font-up"),
+  trayReaderEpubFontLabel: document.getElementById("tray-reader-epub-font-label"),
   trayReaderDarkToggle: document.getElementById("tray-reader-dark-toggle"),
   trayReaderDarkLabel: document.getElementById("tray-reader-dark-label"),
   trayReaderFitToggle: document.getElementById("tray-reader-fit-toggle"),
@@ -1052,6 +1201,10 @@ async function navigateToFolder(folderId, pathIndex = null) {
   if (state.currentFolder !== folderId) {
     exitSelectionMode(false);
   }
+  if (state.currentFilter === "favourites" || state.currentFilter === "trash") {
+    state.currentFilter = "";
+    el.filterTabs.forEach((t) => t.classList.toggle("active", (t.getAttribute("data-type") || "") === ""));
+  }
   state.currentFolder = folderId;
   if (pathIndex !== null) {
     state.folderPath = state.folderPath.slice(0, pathIndex + 1);
@@ -1176,9 +1329,16 @@ if (el.btnViewList) el.btnViewList.addEventListener("click", () => setViewMode("
 async function fetchDocuments() {
   try {
     const url = new URL("/api/documents", window.location.origin);
-    url.searchParams.set("parent_id", state.currentFolder);
-    if (state.currentFilter && state.currentFilter !== "excluded") {
-      url.searchParams.set("file_type", state.currentFilter);
+    if (state.currentFilter === "trash") {
+      url.searchParams.set("parent_id", "trash");
+    } else if (state.currentFilter === "favourites") {
+      url.searchParams.set("pinned", "true");
+      url.searchParams.set("all", "true");
+    } else {
+      url.searchParams.set("parent_id", state.currentFolder);
+      if (state.currentFilter && state.currentFilter !== "excluded") {
+        url.searchParams.set("file_type", state.currentFilter);
+      }
     }
 
     const res = await fetch(url);
@@ -1207,7 +1367,7 @@ async function fetchDocuments() {
       }
 
       // Always keep the Tasks notebook pinned to the top of notebooks on the main page
-      if (state.currentFolder === "") {
+      if (state.currentFolder === "" && state.currentFilter !== "trash") {
         const isTasksA = (a.visible_name || "").trim().toLowerCase() === "tasks";
         const isTasksB = (b.visible_name || "").trim().toLowerCase() === "tasks";
         if (isTasksA !== isTasksB) {
@@ -1233,6 +1393,7 @@ async function fetchDocuments() {
     state.currentRenderedDocs = docs;
     renderDocumentGrid(docs);
     renderContinueShelf();
+    renderFavouritesShelf();
     if (typeof renderMacWorkspace === "function") renderMacWorkspace();
   } catch (e) {
     console.error("Failed to load documents", e);
@@ -1278,6 +1439,52 @@ document.getElementById("continue-shelf-row")?.addEventListener("click", (e) => 
   if (card) openReader(card.dataset.docId);
 });
 
+// "Favourites": pinned documents and folders across the library, shown on Home when any exist.
+async function renderFavouritesShelf() {
+  const shelf = document.getElementById("favourites-shelf");
+  const row = document.getElementById("favourites-shelf-row");
+  if (!shelf || !row) return;
+  const onHome = state.currentFolder === "" && (!state.currentFilter || state.currentFilter === "all") && !el.searchInput?.value.trim();
+  if (!onHome) {
+    shelf.hidden = true;
+    return;
+  }
+  let favs = [];
+  try {
+    const res = await fetch("/api/documents?pinned=true&all=true");
+    if (res.ok) favs = await res.json();
+  } catch (_) {}
+  shelf.hidden = favs.length === 0;
+  const isDark = state.appTheme === "dark";
+  row.innerHTML = favs
+    .slice(0, 12)
+    .map((d) => {
+      const isFolder = d.type === "CollectionType";
+      const thumbHtml = isFolder
+        ? `<span class="shelf-thumb shelf-thumb-folder">${ICONS.folder}</span>`
+        : `<span class="shelf-thumb"><img data-doc-id="${escapeHtml(d.id)}" data-doc-hash="${escapeHtml(d.doc_hash || "")}" loading="lazy" alt=""
+          src="/api/documents/${encodeURIComponent(d.id)}/thumbnail?h=${encodeURIComponent(d.doc_hash || "")}&dark=${isDark}&v=5"></span>`;
+      const meta = isFolder ? "Folder" : `${d.page_count || 0} ${(d.page_count || 0) === 1 ? "page" : "pages"}`;
+      return `<button class="shelf-card" data-doc-id="${escapeHtml(d.id)}" data-doc-type="${escapeHtml(d.type || "")}" data-doc-name="${escapeHtml(d.visible_name || "")}" title="${escapeHtml(d.visible_name)}">
+        ${thumbHtml}
+        <span class="shelf-name">${escapeHtml(d.visible_name)}</span>
+        <span class="shelf-meta">${meta}</span>
+      </button>`;
+    })
+    .join("");
+}
+
+document.getElementById("favourites-shelf-row")?.addEventListener("click", (e) => {
+  const card = e.target.closest(".shelf-card");
+  if (!card) return;
+  if (card.dataset.docType === "CollectionType") {
+    state.folderPath = [{ id: "", name: "Home" }, { id: card.dataset.docId, name: card.dataset.docName || "Folder" }];
+    navigateToFolder(card.dataset.docId);
+  } else {
+    openReader(card.dataset.docId);
+  }
+});
+
 function renderDocumentGrid(docs) {
   if (!el.docGrid) return;
   el.docGrid.innerHTML = "";
@@ -1290,10 +1497,20 @@ function renderDocumentGrid(docs) {
   }
 
   if (docs.length === 0) {
+    const emptyTitle = state.currentFilter === "trash"
+      ? "Trash is empty"
+      : state.currentFilter === "favourites"
+        ? "No favourites yet"
+        : "No documents in this view";
+    const emptyDesc = state.currentFilter === "trash"
+      ? "Deleted documents and folders appear here and can be restored."
+      : state.currentFilter === "favourites"
+        ? "Star any document or folder from its menu to pin it here."
+        : "Items synced from your reMarkable tablet will appear here.";
     el.docGrid.innerHTML = `
       <div style="grid-column: 1/-1; text-align: center; padding: 4rem 1rem; color: var(--text-muted);">
-        <p style="font-size: 1.1rem; margin-bottom: 0.5rem;">No documents in this view</p>
-        <p style="font-size: 0.85rem;">Items synced from your reMarkable tablet will appear here.</p>
+        <p style="font-size: 1.1rem; margin-bottom: 0.5rem;">${emptyTitle}</p>
+        <p style="font-size: 0.85rem;">${emptyDesc}</p>
       </div>
     `;
     updateSelectionUI();
@@ -1305,22 +1522,42 @@ function renderDocumentGrid(docs) {
   docs.forEach((doc) => {
     const isFolder = doc.type === "CollectionType";
     const isExcluded = Boolean(doc.exclude_from_search || doc.effective_exclude);
+    const isTrashed = state.currentFilter === "trash" || doc.parent_id === "trash" || Boolean(doc.deleted);
+    const isPinned = Boolean(doc.pinned);
     const isSelected = state.selectedDocIds.has(doc.id);
     const badgeText = isFolder ? "Folder" : (doc.file_type || "Note").toUpperCase();
     const pageText = isFolder ? "" : `${doc.page_count} ${doc.page_count === 1 ? 'page' : 'pages'}`;
     const weightSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7a3 3 0 0 1 6 0"></path><path d="M6 10h12l1.5 10a2 2 0 0 1-2 2H6.5a2 2 0 0 1-2-2L6 10z"></path><line x1="12" y1="13" x2="12" y2="16"></line><circle cx="12" cy="18.5" r="0.75" fill="currentColor"></circle></svg>`;
-    const optimizeBadge = doc.needs_optimization ? `<span class="doc-badge doc-badge-optimize" title="Heavy file (>30MB or >150 pages). Optimize for reMarkable.">${weightSvg}</span>` : "";
+    const optimizeBadge = doc.needs_optimization && !isTrashed ? `<span class="doc-badge doc-badge-optimize" title="Heavy file (>30MB or >150 pages). Optimize for reMarkable.">${weightSvg}</span>` : "";
+    const favBadge = isPinned && !isTrashed ? `<span class="doc-fav-indicator" title="Favourite" aria-label="Favourite">${ICONS.starFilled}</span>` : "";
+    const restoreBtnHtml = isTrashed ? `<button type="button" class="btn btn-sm btn-restore-inline">${ICONS.restore}<span>Restore</span></button>` : "";
 
     const element = document.createElement("div");
     element.dataset.docId = doc.id;
 
-    const selectControlHtml = `
+    const selectControlHtml = isTrashed ? "" : `
       <label class="doc-select-hit" title="Select ${escapeHtml(doc.visible_name)}">
         <input type="checkbox" class="doc-select-checkbox" ${isSelected ? "checked" : ""} aria-label="Select ${escapeHtml(doc.visible_name)}">
       </label>
     `;
 
-    const menuHtml = `
+    const menuHtml = isTrashed
+      ? `
+      <div class="card-menu-wrapper">
+        <button class="btn-card-menu" title="Options" aria-label="Options">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="1.5"></circle>
+            <circle cx="12" cy="5" r="1.5"></circle>
+            <circle cx="12" cy="19" r="1.5"></circle>
+          </svg>
+        </button>
+        <div class="card-menu-dropdown" style="display: none;">
+          <button class="menu-item menu-item-restore">${ICONS.restore}<span>Restore from Trash</span></button>
+          <button class="menu-item menu-item-copy-id">${ICONS.copy}<span>Copy ID</span></button>
+        </div>
+      </div>
+      `
+      : `
       <div class="card-menu-wrapper">
         <button class="btn-card-menu" title="Options" aria-label="Options">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1339,6 +1576,11 @@ function renderDocumentGrid(docs) {
             <span>${isFolder ? 'Open Folder' : 'Open & Read'}</span>
           </button>
           ${!isFolder ? `<a href="/?read=${doc.id}" target="_blank" rel="noopener" class="menu-item menu-item-read-tab" style="text-decoration: none; color: inherit;">${ICONS.readTab}<span>Read in New Tab</span></a>` : ""}
+          <button class="menu-item menu-item-favourite">
+            ${isPinned ? ICONS.starFilled : ICONS.star}
+            <span>${isPinned ? 'Remove from Favourites' : 'Add to Favourites'}</span>
+          </button>
+          <button class="menu-item menu-item-rename">${ICONS.rename}<span>Rename...</span></button>
           ${isFolder ? `<button class="menu-item menu-item-new-subfolder">${ICONS.folder}<span>New Subfolder...</span></button>` : ""}
           <button class="menu-item menu-item-move">${ICONS.move}<span>Move to Folder...</span></button>
           <button class="menu-item menu-item-select">${ICONS.check}<span>Select Multiple...</span></button>
@@ -1371,13 +1613,14 @@ function renderDocumentGrid(docs) {
         ${selectControlHtml}
         <div class="doc-list-icon">${listIcon}</div>
         <div class="doc-list-title-col">
-          <div class="doc-list-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)}</div>
+          <div class="doc-list-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)} ${favBadge}</div>
         </div>
         <div class="doc-list-meta-col">
           <span class="doc-badge">${badgeText}</span>
           ${optimizeBadge}
           <span>${pageText}</span>
           <span class="doc-list-date">${formatModifiedDate(doc.last_modified)}</span>
+          ${restoreBtnHtml}
           ${menuHtml}
         </div>
       `;
@@ -1389,7 +1632,8 @@ function renderDocumentGrid(docs) {
           <svg class="folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
           </svg>
-          <div class="doc-card-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)}</div>
+          <div class="doc-card-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)} ${favBadge}</div>
+          ${restoreBtnHtml}
           ${menuHtml}
         `;
       } else {
@@ -1401,6 +1645,7 @@ function renderDocumentGrid(docs) {
           <div class="doc-card-body">
             <div class="card-header-row">
               <div class="doc-card-title" title="${escapeHtml(doc.visible_name)}">${escapeHtml(doc.visible_name)}</div>
+              ${favBadge}
               ${menuHtml}
             </div>
             <div class="doc-card-meta">
@@ -1408,6 +1653,7 @@ function renderDocumentGrid(docs) {
               ${optimizeBadge}
               <span>${pageText}</span>
             </div>
+            ${restoreBtnHtml}
           </div>
         `;
       }
@@ -1511,7 +1757,11 @@ function renderDocumentGrid(docs) {
 
     // Click on item body toggles selection in Selection Mode, otherwise opens folder / document
     element.addEventListener("click", (e) => {
-      if (e.target.closest(".card-menu-wrapper") || e.target.closest(".doc-select-hit")) return;
+      if (e.target.closest(".card-menu-wrapper") || e.target.closest(".doc-select-hit") || e.target.closest(".btn-restore-inline")) return;
+      if (isTrashed) {
+        if (window.innerWidth <= 768) openMobileActionTray(doc);
+        return;
+      }
       if (state.selectionMode) {
         e.preventDefault();
         toggleDocSelection(doc.id, { shiftKey: e.shiftKey });
@@ -1650,6 +1900,41 @@ function renderDocumentGrid(docs) {
       });
     }
 
+    const mFav = element.querySelector(".menu-item-favourite");
+    if (mFav) {
+      mFav.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuDropdown.style.display = "none";
+        toggleFavouriteDocument(doc);
+      });
+    }
+
+    const mRename = element.querySelector(".menu-item-rename");
+    if (mRename) {
+      mRename.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuDropdown.style.display = "none";
+        openRenameDocModal(doc);
+      });
+    }
+
+    const mRestore = element.querySelector(".menu-item-restore");
+    if (mRestore) {
+      mRestore.addEventListener("click", (e) => {
+        e.stopPropagation();
+        menuDropdown.style.display = "none";
+        restoreDocument(doc);
+      });
+    }
+
+    const btnRestoreInline = element.querySelector(".btn-restore-inline");
+    if (btnRestoreInline) {
+      btnRestoreInline.addEventListener("click", (e) => {
+        e.stopPropagation();
+        restoreDocument(doc);
+      });
+    }
+
     const mDelete = element.querySelector(".menu-item-delete");
     if (mDelete) {
       mDelete.addEventListener("click", (e) => {
@@ -1691,6 +1976,8 @@ function openMobileActionTray(doc) {
 
   const isFolder = doc.type === "CollectionType";
   const isExcluded = doc.exclude_from_search || doc.effective_exclude;
+  const isTrashed = state.currentFilter === "trash" || doc.parent_id === "trash" || Boolean(doc.deleted);
+  const isPinned = Boolean(doc.pinned);
   const pageCount = doc.page_count || 0;
 
   if (isFolder) {
@@ -1704,15 +1991,16 @@ function openMobileActionTray(doc) {
   }
 
   el.trayDocTitle.textContent = doc.visible_name;
-  const statusStr = isExcluded ? "Excluded from Search" : "Indexed";
-  el.trayDocMeta.textContent = isFolder 
-    ? `Folder • ${statusStr}` 
+  const statusStr = isTrashed ? "In Trash" : (isExcluded ? "Excluded from Search" : "Indexed");
+  el.trayDocMeta.textContent = isFolder
+    ? `Folder • ${statusStr}`
     : `${doc.file_type === "notebook" ? "Notebook" : (doc.file_type || "Document").toUpperCase()} • ${pageCount} ${pageCount === 1 ? "page" : "pages"} • ${statusStr}`;
 
+  if (el.trayBtnOpen) el.trayBtnOpen.style.display = isTrashed ? "none" : "flex";
   el.trayLabelOpen.textContent = isFolder ? "Open Folder" : "Open & Read";
 
   if (el.trayBtnReadTab) {
-    if (isFolder) {
+    if (isFolder || isTrashed) {
       el.trayBtnReadTab.style.display = "none";
     } else {
       el.trayBtnReadTab.style.display = "flex";
@@ -1722,19 +2010,35 @@ function openMobileActionTray(doc) {
   }
 
   if (el.trayBtnType) {
-    el.trayBtnType.style.display = !isFolder && (doc.file_type === "notebook" || !doc.file_type) ? "flex" : "none";
+    el.trayBtnType.style.display = !isTrashed && !isFolder && (doc.file_type === "notebook" || !doc.file_type) ? "flex" : "none";
   }
 
   if (el.trayBtnOptimize) {
-    el.trayBtnOptimize.style.display = !isFolder ? "flex" : "none";
+    el.trayBtnOptimize.style.display = !isTrashed && !isFolder ? "flex" : "none";
   }
 
   if (el.trayBtnNewSubfolder) {
-    el.trayBtnNewSubfolder.style.display = isFolder ? "flex" : "none";
+    el.trayBtnNewSubfolder.style.display = !isTrashed && isFolder ? "flex" : "none";
+  }
+
+  if (el.trayBtnMove) el.trayBtnMove.style.display = isTrashed ? "none" : "flex";
+  if (el.trayBtnSelect) el.trayBtnSelect.style.display = isTrashed ? "none" : "flex";
+  if (el.trayBtnDelete) el.trayBtnDelete.style.display = isTrashed ? "none" : "flex";
+  if (el.trayBtnRestore) el.trayBtnRestore.style.display = isTrashed ? "flex" : "none";
+
+  if (el.trayBtnFavourite) {
+    el.trayBtnFavourite.style.display = isTrashed ? "none" : "flex";
+    if (el.trayIconFavourite) el.trayIconFavourite.innerHTML = isPinned ? ICONS.starFilled : ICONS.star;
+    if (el.trayLabelFavourite) el.trayLabelFavourite.textContent = isPinned ? "Remove from Favourites" : "Add to Favourites";
+    if (el.trayDescFavourite) el.trayDescFavourite.textContent = isPinned ? "Unpin from Favourites in your library and on tablet" : "Pin to Favourites in your library and on tablet";
+  }
+
+  if (el.trayBtnRename) {
+    el.trayBtnRename.style.display = isTrashed ? "none" : "flex";
   }
 
   if (el.trayBtnExport) {
-    el.trayBtnExport.style.display = "flex";
+    el.trayBtnExport.style.display = isTrashed ? "none" : "flex";
     const exportLabel = el.trayBtnExport.querySelector(".tray-btn-text strong");
     const exportDesc = el.trayBtnExport.querySelector(".tray-btn-text span");
     if (exportLabel && exportDesc) {
@@ -1749,6 +2053,7 @@ function openMobileActionTray(doc) {
   }
 
   if (el.trayBtnExclude) {
+    el.trayBtnExclude.style.display = isTrashed ? "none" : "flex";
     if (isExcluded) {
       el.trayIconExclude.innerHTML = ICONS.check;
       el.trayLabelExclude.textContent = "Include in Search & Tasks";
@@ -1874,6 +2179,33 @@ if (el.trayBtnSelect) {
     const doc = selectedMobileDoc;
     closeMobileActionTray();
     enterSelectionMode(doc.id);
+  });
+}
+
+if (el.trayBtnFavourite) {
+  el.trayBtnFavourite.addEventListener("click", () => {
+    if (!selectedMobileDoc) return;
+    const doc = selectedMobileDoc;
+    closeMobileActionTray();
+    toggleFavouriteDocument(doc);
+  });
+}
+
+if (el.trayBtnRename) {
+  el.trayBtnRename.addEventListener("click", () => {
+    if (!selectedMobileDoc) return;
+    const doc = selectedMobileDoc;
+    closeMobileActionTray();
+    openRenameDocModal(doc);
+  });
+}
+
+if (el.trayBtnRestore) {
+  el.trayBtnRestore.addEventListener("click", () => {
+    if (!selectedMobileDoc) return;
+    const doc = selectedMobileDoc;
+    closeMobileActionTray();
+    restoreDocument(doc);
   });
 }
 
@@ -2596,14 +2928,14 @@ async function uploadExternalFiles(fileList, targetFolderId, targetFolderName) {
   if (!fileList || fileList.length === 0) return;
   const files = Array.from(fileList);
 
-  const allowedExts = [".pdf", ".epub", ".cbz", ".md", ".markdown", ".txt"];
+  const allowedExts = [".pdf", ".epub", ".cbz", ".jpg", ".jpeg", ".png", ".webp", ".md", ".markdown", ".txt"];
   const validFiles = files.filter((f) => {
     const lower = f.name.toLowerCase();
     return allowedExts.some((ext) => lower.endsWith(ext));
   });
 
   if (validFiles.length === 0) {
-    showToast("Unsupported file type. Drop PDF, EPUB, CBZ, Markdown or TXT files.", "error");
+    showToast("Unsupported file type. Drop PDF, EPUB, CBZ, JPG, PNG, WebP, Markdown or TXT files.", "error");
     return;
   }
 
@@ -2893,12 +3225,138 @@ if (el.formNewFolder) {
   });
 }
 
-// Confirmation and Document Deletion
+// --- Rename, Favourite, Delete (Trash) & Restore ---
+let renameTargetDoc = null;
+
+function openRenameDocModal(doc) {
+  if (!el.renameDocModal || !el.inputRenameDocName) return;
+  renameTargetDoc = doc;
+  const isFolder = doc.type === "CollectionType";
+  if (el.renameModalTitle) {
+    el.renameModalTitle.textContent = isFolder ? "Rename Folder" : "Rename Document";
+  }
+  el.inputRenameDocName.value = doc.visible_name || "";
+  if (el.renameDocError) {
+    el.renameDocError.textContent = "";
+    el.renameDocError.hidden = true;
+  }
+  if (typeof el.renameDocModal.showModal === "function") {
+    if (!el.renameDocModal.open) el.renameDocModal.showModal();
+  } else {
+    el.renameDocModal.setAttribute("open", "");
+  }
+  setTimeout(() => {
+    el.inputRenameDocName.focus();
+    el.inputRenameDocName.select();
+  }, 20);
+}
+
+function closeRenameDocModal() {
+  if (!el.renameDocModal) return;
+  if (typeof el.renameDocModal.close === "function" && el.renameDocModal.open) {
+    el.renameDocModal.close();
+  } else {
+    el.renameDocModal.removeAttribute("open");
+  }
+  renameTargetDoc = null;
+}
+
+if (el.btnRenameDocClose) el.btnRenameDocClose.addEventListener("click", closeRenameDocModal);
+if (el.btnRenameDocCancel) el.btnRenameDocCancel.addEventListener("click", closeRenameDocModal);
+
+if (el.formRenameDoc) {
+  el.formRenameDoc.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!renameTargetDoc) return;
+    const newName = (el.inputRenameDocName?.value || "").trim();
+    if (!newName) {
+      if (el.renameDocError) {
+        el.renameDocError.textContent = "Name cannot be empty.";
+        el.renameDocError.hidden = false;
+      }
+      return;
+    }
+    if (el.btnRenameDocSubmit) el.btnRenameDocSubmit.disabled = true;
+    try {
+      const res = await fetch(`/api/documents/${encodeURIComponent(renameTargetDoc.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: newName }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (el.renameDocError) {
+          el.renameDocError.textContent = err.detail || "Failed to rename item.";
+          el.renameDocError.hidden = false;
+        }
+        return;
+      }
+      closeRenameDocModal();
+      state.allDocs = [];
+      showToast(`Renamed to "${newName}"`, "success");
+      await fetchDocuments();
+    } catch (err) {
+      console.error("Failed to rename item", err);
+      if (el.renameDocError) {
+        el.renameDocError.textContent = "Network error while renaming.";
+        el.renameDocError.hidden = false;
+      }
+    } finally {
+      if (el.btnRenameDocSubmit) el.btnRenameDocSubmit.disabled = false;
+    }
+  });
+}
+
+async function toggleFavouriteDocument(doc) {
+  const nextPinned = !doc.pinned;
+  try {
+    const res = await fetch(`/api/documents/${encodeURIComponent(doc.id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned: nextPinned }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || "Failed to update favourite", "error");
+      return;
+    }
+    state.allDocs = [];
+    showToast(
+      nextPinned ? `Added "${doc.visible_name}" to Favourites` : `Removed "${doc.visible_name}" from Favourites`,
+      "success",
+    );
+    await fetchDocuments();
+  } catch (err) {
+    console.error("Failed to toggle favourite", err);
+    showToast("Error updating favourite", "error");
+  }
+}
+
+async function restoreDocument(doc) {
+  try {
+    const res = await fetch(`/api/documents/${encodeURIComponent(doc.id)}/restore`, {
+      method: "POST",
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || "Failed to restore item", "error");
+      return;
+    }
+    state.allDocs = [];
+    showToast(`Restored "${doc.visible_name}"`, "success");
+    await fetchDocuments();
+  } catch (err) {
+    console.error("Failed to restore item", err);
+    showToast("Error restoring item", "error");
+  }
+}
+
+// Confirmation and Document Deletion (Move to Trash)
 async function confirmDeleteDocument(doc) {
   const isFolder = doc.type === "CollectionType";
   const confirmMsg = isFolder
-    ? `Delete folder "${doc.visible_name}" and all its contents?\n\nThis will remove all nested documents and subfolders from your library.`
-    : `Are you sure you want to delete "${doc.visible_name}"?`;
+    ? `Move folder "${doc.visible_name}" and its contents to Trash?`
+    : `Move "${doc.visible_name}" to Trash?`;
 
   if (!confirm(confirmMsg)) return;
 
@@ -2909,7 +3367,13 @@ async function confirmDeleteDocument(doc) {
       showToast(err.detail || "Failed to delete item", "error");
       return;
     }
-    showToast(isFolder ? `Folder "${doc.visible_name}" deleted` : `"${doc.visible_name}" deleted`, "success");
+    state.allDocs = [];
+    showToast(
+      isFolder ? `Folder "${doc.visible_name}" moved to Trash` : `"${doc.visible_name}" moved to Trash`,
+      "success",
+      5000,
+      { actionLabel: "Undo", onAction: () => restoreDocument(doc) },
+    );
     await fetchDocuments();
   } catch (err) {
     console.error("Failed to delete item", err);
@@ -2931,6 +3395,10 @@ function openReaderOptionsTray() {
   if (el.trayReaderExcludeLabel) {
     const isExcluded = state.currentDoc.exclude_from_search || state.currentDoc.effective_exclude;
     el.trayReaderExcludeLabel.textContent = isExcluded ? "Include in Search" : "Exclude from Search";
+  }
+  if (el.trayReaderConvertText) {
+    const isNotebook = state.currentDoc.file_type === "notebook" || !state.currentDoc.file_type;
+    el.trayReaderConvertText.style.display = isNotebook ? "flex" : "none";
   }
 
   el.readerOptionsTray.style.display = "flex";
@@ -2959,11 +3427,31 @@ if (el.btnReaderTypeMobile) {
   });
 }
 
+if (el.trayReaderConvertText) {
+  el.trayReaderConvertText.addEventListener("click", () => {
+    closeReaderOptionsTray();
+    openHandwritingModal();
+  });
+}
+
 if (el.trayReaderDarkToggle) {
   el.trayReaderDarkToggle.addEventListener("click", () => {
     closeReaderOptionsTray();
     if (el.btnPageDarkToggle) el.btnPageDarkToggle.click();
   });
+}
+
+if (el.trayReaderEpubLayout) {
+  el.trayReaderEpubLayout.addEventListener("click", () => {
+    closeReaderOptionsTray();
+    toggleEpubLayout();
+  });
+}
+if (el.trayReaderEpubFontDown) {
+  el.trayReaderEpubFontDown.addEventListener("click", () => setEpubFontScale(state.epubFontScale - 0.1));
+}
+if (el.trayReaderEpubFontUp) {
+  el.trayReaderEpubFontUp.addEventListener("click", () => setEpubFontScale(state.epubFontScale + 0.1));
 }
 
 if (el.trayReaderTwoPageToggle) {
@@ -3043,6 +3531,9 @@ el.filterTabs.forEach((tab) => {
     el.filterTabs.forEach((t) => t.classList.remove("active"));
     tab.classList.add("active");
     state.currentFilter = tab.getAttribute("data-type") || "";
+    if (state.currentFilter === "trash") {
+      exitSelectionMode(false);
+    }
     fetchDocuments();
   });
 });
@@ -3193,7 +3684,7 @@ function renderPages(svgTexts) {
     const w = vb.length === 4 && vb[2] > 0 ? vb[2] : Number(svgEl.getAttribute("width")) || 0;
     const h = vb.length === 4 && vb[3] > 0 ? vb[3] : Number(svgEl.getAttribute("height")) || 0;
     // Standard reMarkable portrait ratio is 4:3 (~1.33); taller SVGs are vertically scrolled infinite pages.
-    if (w > 0 && h / w > 1.55) {
+    if (w > 0 && h / w > 1.45) {
       svgEl.classList.add("tall-page");
       hasTallPage = true;
     }
@@ -3201,6 +3692,306 @@ function renderPages(svgTexts) {
   el.readerCanvasWrapper.classList.toggle("has-tall-page", hasTallPage);
   el.readerView?.classList.toggle("has-tall-page", hasTallPage);
 }
+
+// --- Reflowable EPUB Reader ---
+function docHasEpub(doc) {
+  return Boolean((doc?.files || []).some((f) => (f.file_id || "").toLowerCase().endsWith(".epub")));
+}
+
+function docHasPdf(doc) {
+  return Boolean((doc?.files || []).some((f) => (f.file_id || "").toLowerCase().endsWith(".pdf")));
+}
+
+function epubFractionOfChapter(chapters, index) {
+  if (!Array.isArray(chapters) || chapters.length === 0 || index <= 0) return 0;
+  const weights = chapters.map((c) => Math.max(Number(c.size) || 1, 1));
+  const total = weights.reduce((a, b) => a + b, 0);
+  if (total <= 0) return 0;
+  let before = 0;
+  const end = Math.min(index, weights.length);
+  for (let i = 0; i < end; i++) before += weights[i];
+  return before / total;
+}
+
+function epubChapterAtFraction(chapters, fraction) {
+  if (!Array.isArray(chapters) || chapters.length === 0) return 0;
+  const f = Math.max(0, Math.min(Number(fraction) || 0, 1));
+  const weights = chapters.map((c) => Math.max(Number(c.size) || 1, 1));
+  const total = weights.reduce((a, b) => a + b, 0);
+  if (total <= 0) return 0;
+  let acc = 0;
+  for (let i = 0; i < weights.length; i++) {
+    acc += weights[i] / total;
+    if (f < acc) return i;
+  }
+  return Math.max(chapters.length - 1, 0);
+}
+
+function epubTabletPageCount(doc) {
+  const active = (doc?.pages || []).filter((p) => !p.deleted).length;
+  return Math.max(active, Number(doc?.page_count) || 0);
+}
+
+function epubInitialChapter(doc, chapters, storedPos = null, explicitPageIdx = null) {
+  if (!Array.isArray(chapters) || chapters.length === 0) return 0;
+  const pageCount = epubTabletPageCount(doc);
+  if (explicitPageIdx !== null && explicitPageIdx !== undefined && !isNaN(explicitPageIdx) && pageCount > 1) {
+    return epubChapterAtFraction(chapters, Number(explicitPageIdx) / pageCount);
+  }
+  const hasLocal = storedPos && typeof storedPos.chapter === "number" && !isNaN(storedPos.chapter);
+  const localChapter = hasLocal ? Math.max(0, Math.min(storedPos.chapter, chapters.length - 1)) : 0;
+  const localTime = hasLocal ? (Number(storedPos.time) || 0) : 0;
+  const rawOpened = Number(doc?.last_opened) || 0;
+  const tabletTime = rawOpened > 1e11 ? rawOpened / 1000 : rawOpened;
+  const lastPage = Number(doc?.last_opened_page) || 0;
+  if ((!hasLocal || tabletTime > localTime + 60) && pageCount > 1 && lastPage > 0) {
+    return epubChapterAtFraction(chapters, lastPage / pageCount);
+  }
+  return localChapter;
+}
+
+function epubTabletPageForChapter(doc, chapters, chapterIdx) {
+  const pageCount = epubTabletPageCount(doc);
+  if (pageCount <= 1) return null;
+  const frac = epubFractionOfChapter(chapters, chapterIdx);
+  return Math.max(0, Math.min(pageCount - 1, Math.floor(frac * pageCount)));
+}
+
+function epubReadingCss(dark, fontScale) {
+  const bg = dark ? "#18181b" : "#fbfaf7";
+  const fg = dark ? "#e4e4e7" : "#1c1917";
+  const link = dark ? "#93c5fd" : "#1d4ed8";
+  const px = Math.round(18 * Math.min(2.0, Math.max(0.7, Number(fontScale) || 1.0)));
+  return [
+    `html { background: ${bg} !important; }`,
+    `body { background: ${bg} !important; color: ${fg} !important; max-width: 40em; margin: 2.5em auto !important; padding: 0 1.5em 5em !important; font: ${px}px/1.65 "New York", Georgia, serif !important; overflow-wrap: break-word; }`,
+    `p, li, span, div, h1, h2, h3, h4, h5, h6, blockquote, dd, dt, figcaption, td, th { color: ${fg} !important; background: transparent !important; }`,
+    `a { color: ${link} !important; }`,
+    `img, svg { max-width: 100% !important; height: auto !important; ${dark ? "filter: brightness(0.9);" : ""} }`,
+  ].join("\n");
+}
+
+function readStoredEpubPos(docId) {
+  try {
+    const raw = localStorage.getItem(`rmc_epub_pos_${docId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function writeStoredEpubPos(docId, chapterIdx) {
+  try {
+    localStorage.setItem(
+      `rmc_epub_pos_${docId}`,
+      JSON.stringify({ chapter: chapterIdx, time: Date.now() / 1000 }),
+    );
+  } catch (_) {}
+}
+
+let epubPendingFragment = "";
+
+function applyEpubStyles() {
+  const frame = el.readerEpubFrame;
+  if (!frame || !state.epubMode) return;
+  try {
+    const fdoc = frame.contentDocument;
+    if (!fdoc) return;
+    let styleEl = fdoc.getElementById("unremarkable-style");
+    if (!styleEl) {
+      styleEl = fdoc.createElement("style");
+      styleEl.id = "unremarkable-style";
+      (fdoc.head || fdoc.documentElement)?.appendChild(styleEl);
+    }
+    styleEl.textContent = epubReadingCss(state.pageDarkMode, state.epubFontScale);
+  } catch (_) {}
+}
+
+function updateEpubControls() {
+  const doc = state.currentDoc;
+  const hasEpub = docHasEpub(doc);
+  const hasPdf = docHasPdf(doc);
+  const inEpub = Boolean(state.epubMode);
+  const scalePct = `${Math.round(state.epubFontScale * 100)}%`;
+
+  el.readerView?.classList.toggle("epub-mode", inEpub);
+  if (el.readerEpubWrapper) el.readerEpubWrapper.style.display = inEpub ? "flex" : "none";
+  if (el.readerCanvasWrapper) el.readerCanvasWrapper.style.display = inEpub ? "none" : "flex";
+  if (el.epubFontControls) el.epubFontControls.style.display = inEpub ? "inline-flex" : "none";
+  if (el.epubFontScaleLabel) el.epubFontScaleLabel.textContent = scalePct;
+  if (el.trayReaderEpubFont) el.trayReaderEpubFont.style.display = inEpub ? "flex" : "none";
+  if (el.trayReaderEpubFontLabel) el.trayReaderEpubFontLabel.textContent = scalePct;
+
+  const canSwitchLayout = hasEpub && hasPdf;
+  const toggleLabel = inEpub ? "Original layout" : "Reflowable";
+  if (el.btnEpubLayoutToggle) {
+    el.btnEpubLayoutToggle.style.display = canSwitchLayout ? "" : "none";
+    el.btnEpubLayoutToggle.textContent = toggleLabel;
+  }
+  if (el.trayReaderEpubLayout) {
+    el.trayReaderEpubLayout.style.display = canSwitchLayout ? "" : "none";
+  }
+  if (el.trayReaderEpubLayoutLabel) {
+    el.trayReaderEpubLayoutLabel.textContent = toggleLabel;
+  }
+  if (el.readerPageLabel) el.readerPageLabel.textContent = inEpub ? "Chapter" : "Page";
+  if (el.readerPageLabelEdit) el.readerPageLabelEdit.textContent = inEpub ? "Chapter" : "Page";
+}
+
+function setEpubFontScale(nextScale) {
+  const clamped = Math.round(Math.min(2.0, Math.max(0.7, Number(nextScale) || 1.0)) * 10) / 10;
+  state.epubFontScale = clamped;
+  try {
+    localStorage.setItem("rmc_epub_font_scale", String(clamped));
+  } catch (_) {}
+  updateEpubControls();
+  applyEpubStyles();
+}
+
+function loadEpubChapter(chapterIdx, fragment = "", syncPosition = true) {
+  const doc = state.currentDoc;
+  const chapters = state.epubManifest?.chapters || [];
+  if (!doc || !state.epubMode || chapters.length === 0) return false;
+  const target = Math.max(0, Math.min(Number(chapterIdx) || 0, chapters.length - 1));
+  state.epubChapterIdx = target;
+  epubPendingFragment = fragment || "";
+  const ch = chapters[target];
+
+  if (el.readerPageCurrent) el.readerPageCurrent.textContent = String(target + 1);
+  if (el.readerPageTotal) el.readerPageTotal.textContent = String(chapters.length);
+  if (el.readerPageTotalEdit) el.readerPageTotalEdit.textContent = String(chapters.length);
+  if (el.readerPageInput && document.activeElement !== el.readerPageInput) {
+    el.readerPageInput.value = String(target + 1);
+    el.readerPageInput.max = String(chapters.length);
+  }
+  if (el.readerScrubber) {
+    el.readerScrubber.max = String(chapters.length);
+    el.readerScrubber.value = String(target + 1);
+    const wrap = el.readerScrubber.closest?.(".reader-scrubber-wrap");
+    if (wrap) wrap.hidden = chapters.length <= 1;
+  }
+  if (el.btnPagePrev) el.btnPagePrev.disabled = target <= 0;
+  if (el.btnPageNext) el.btnPageNext.disabled = target >= chapters.length - 1;
+
+  if (el.readerEpubFrame) {
+    el.readerEpubFrame.src = `/api/documents/${encodeURIComponent(doc.id)}/epub/item?path=${encodeURIComponent(ch.path)}`;
+  }
+
+  writeStoredEpubPos(doc.id, target);
+  if (syncPosition) {
+    const tabletPage = epubTabletPageForChapter(doc, chapters, target);
+    if (tabletPage !== null) {
+      state.currentPageIdx = tabletPage;
+      saveDocumentPosition(doc.id, tabletPage);
+    }
+  }
+  if (sidePanelTab === "toc" && isSidePanelOpen()) markCurrentChapter();
+  return true;
+}
+
+async function startEpubReader(doc, explicitPageIdx = null) {
+  stopScrollReader();
+  const res = await fetch(`/api/documents/${encodeURIComponent(doc.id)}/epub/manifest`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const manifest = await res.json();
+  if (state.currentDoc !== doc) return false;
+  if (!manifest.chapters || manifest.chapters.length === 0) {
+    throw new Error("EPUB has no readable chapters");
+  }
+  state.epubManifest = manifest;
+  state.epubMode = true;
+  updateEpubControls();
+  const startCh = epubInitialChapter(doc, manifest.chapters, readStoredEpubPos(doc.id), explicitPageIdx);
+  loadEpubChapter(startCh, "", explicitPageIdx !== null);
+  return true;
+}
+
+function stopEpubReader() {
+  state.epubMode = false;
+  state.epubManifest = null;
+  state.epubChapterIdx = 0;
+  epubPendingFragment = "";
+  if (el.readerEpubFrame) el.readerEpubFrame.src = "about:blank";
+  updateEpubControls();
+}
+
+async function toggleEpubLayout() {
+  const doc = state.currentDoc;
+  if (!doc || !docHasEpub(doc)) return;
+  if (state.epubMode) {
+    const chapters = state.epubManifest?.chapters || [];
+    const mappedPage = epubTabletPageForChapter(doc, chapters, state.epubChapterIdx);
+    try {
+      localStorage.setItem(`rmc_epub_layout_${doc.id}`, "pdf");
+    } catch (_) {}
+    stopEpubReader();
+    if (mappedPage !== null) state.currentPageIdx = spreadStart(mappedPage);
+    loadCurrentPage();
+  } else {
+    const pageCount = epubTabletPageCount(doc);
+    const mappedPage = pageCount > 1 ? state.currentPageIdx : null;
+    try {
+      localStorage.setItem(`rmc_epub_layout_${doc.id}`, "reflow");
+    } catch (_) {}
+    try {
+      await startEpubReader(doc, mappedPage);
+    } catch (e) {
+      showToast(`Couldn't open reflowable EPUB: ${e.message}`, "error");
+    }
+  }
+}
+
+if (el.btnEpubFontDown) el.btnEpubFontDown.addEventListener("click", () => setEpubFontScale(state.epubFontScale - 0.1));
+if (el.btnEpubFontUp) el.btnEpubFontUp.addEventListener("click", () => setEpubFontScale(state.epubFontScale + 0.1));
+if (el.btnEpubLayoutToggle) el.btnEpubLayoutToggle.addEventListener("click", toggleEpubLayout);
+
+if (el.readerEpubFrame) {
+  el.readerEpubFrame.addEventListener("load", () => {
+    if (!state.epubMode) return;
+    applyEpubStyles();
+    try {
+      const fdoc = el.readerEpubFrame.contentDocument;
+      if (!fdoc) return;
+      if (epubPendingFragment) {
+        const frag = epubPendingFragment;
+        epubPendingFragment = "";
+        const target = fdoc.getElementById(frag) || fdoc.querySelector(`[name="${CSS.escape(frag)}"]`);
+        if (target) target.scrollIntoView({ block: "start" });
+      }
+      fdoc.addEventListener("click", (ev) => {
+        const link = ev.target?.closest?.("a[data-epub-path]");
+        if (!link) return;
+        const targetPath = link.getAttribute("data-epub-path") || "";
+        const targetFrag = link.getAttribute("data-epub-fragment") || "";
+        const chapters = state.epubManifest?.chapters || [];
+        const idx = chapters.findIndex((c) => c.path === targetPath);
+        if (idx >= 0) {
+          ev.preventDefault();
+          loadEpubChapter(idx, targetFrag);
+        }
+      });
+      fdoc.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowLeft" || ev.key === "[") {
+          ev.preventDefault();
+          stepPage(-1);
+        } else if (ev.key === "ArrowRight" || ev.key === "]") {
+          ev.preventDefault();
+          stepPage(1);
+        } else if (ev.key === "-" || ev.key === "_") {
+          ev.preventDefault();
+          setEpubFontScale(state.epubFontScale - 0.1);
+        } else if (ev.key === "=" || ev.key === "+") {
+          ev.preventDefault();
+          setEpubFontScale(state.epubFontScale + 0.1);
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          closeReader();
+        }
+      });
+    } catch (_) {}
+  });
+}
+// --- End Reflowable EPUB Reader ---
 
 // --- Page navigation (single page or two-page spread) ---
 // Every page turn (buttons, keys, tap zones, swipe, page jump) goes through goToPage/stepPage.
@@ -3238,6 +4029,9 @@ function stepScreen(side) {
 
 function goToPage(idx) {
   if (!state.currentDoc) return false;
+  if (state.epubMode) {
+    return loadEpubChapter(idx);
+  }
   const target = spreadStart(Math.max(0, Math.min(idx, readerPageCount() - 1)));
   if (target === state.currentPageIdx) return false;
   state.currentPageIdx = target;
@@ -3249,6 +4043,9 @@ function goToPage(idx) {
 }
 
 function stepPage(direction) {
+  if (state.epubMode) {
+    return loadEpubChapter(state.epubChapterIdx + (direction > 0 ? 1 : -1));
+  }
   const shown = spreadPages(spreadStart(state.currentPageIdx));
   return goToPage(direction > 0 ? shown[shown.length - 1] + 1 : shown[0] - 1);
 }
@@ -3340,6 +4137,7 @@ async function openReader(docId, initialPageIdx = null) {
     if (request !== readerRequest) return;
 
     state.currentDoc = doc;
+    stopEpubReader();
     applyPageTurnMode(doc.page_turn_mode ?? localStorage.getItem("rmc_page_turn_mode") ?? "both", false);
     state.pageDarkMode = doc.page_dark_mode ?? true;
     applyFitMode(doc.fit_mode ?? "fit-page");
@@ -3357,6 +4155,10 @@ async function openReader(docId, initialPageIdx = null) {
     state.currentPageIdx = startingPage;
     state.currentDoc._savedPageIdx = startingPage;
     el.readerTitle.textContent = doc.visible_name;
+    if (el.btnReaderConvertText) {
+      const isNotebook = doc.file_type === "notebook" || !doc.file_type;
+      el.btnReaderConvertText.style.display = isNotebook ? "" : "none";
+    }
     updateTwoPageControls();
 
     updateReaderExclusionState();
@@ -3378,6 +4180,20 @@ async function openReader(docId, initialPageIdx = null) {
       if (fromTasks) history.pushState({ fromTasks: true, docId, pageIdx: startingPage }, "", url);
       else history.replaceState({ ...history.state, docId, pageIdx: startingPage }, "", url);
     } catch (_) {}
+
+    const savedLayout = localStorage.getItem(`rmc_epub_layout_${docId}`) || "reflow";
+    if (docHasEpub(doc) && (savedLayout !== "pdf" || !docHasPdf(doc))) {
+      try {
+        await startEpubReader(doc, initialPageIdx);
+        return;
+      } catch (e) {
+        if (!docHasPdf(doc)) {
+          el.readerCanvasWrapper.innerHTML = `<div style="color: var(--danger); padding: 2rem; text-align: center;">Could not open EPUB: ${escapeHtml(e.message)}</div>`;
+          return;
+        }
+      }
+    }
+    updateEpubControls();
     loadCurrentPage();
   } catch (e) {
     console.error("Failed to open document", e);
@@ -3469,7 +4285,9 @@ el.btnReaderConvert.addEventListener("click", () => {
 
 function closeReader(updateHistory = true) {
   ++readerRequest;
+  closeHandwritingModal();
   stopScrollReader();
+  stopEpubReader();
   pageSvgCache.clear();
   if (state.currentDoc) {
     const docId = state.currentDoc.id;
@@ -3624,15 +4442,17 @@ async function loadCurrentPage() {
 // --- Reader Page Jump Controller ---
 function openPageJumpInput() {
   if (!state.currentDoc) return;
-  const pages = (state.currentDoc.pages || []).filter((p) => !p.deleted);
-  const totalPages = Math.max(pages.length, 1);
+  const totalPages = state.epubMode
+    ? Math.max((state.epubManifest?.chapters || []).length, 1)
+    : Math.max((state.currentDoc.pages || []).filter((p) => !p.deleted).length, 1);
+  const currentIdx = state.epubMode ? state.epubChapterIdx : state.currentPageIdx;
 
   if (!el.readerPageDisplay || !el.readerPageJumpForm || !el.readerPageInput) return;
 
   el.readerNav?.classList.add("is-editing");
   el.readerPageDisplay.style.display = "none";
   el.readerPageJumpForm.style.display = "inline-flex";
-  el.readerPageInput.value = String(state.currentPageIdx + 1);
+  el.readerPageInput.value = String(currentIdx + 1);
   el.readerPageInput.max = String(totalPages);
   if (el.readerPageTotalEdit) el.readerPageTotalEdit.textContent = String(totalPages);
 
@@ -3654,7 +4474,7 @@ function closePageJumpInput(applyJump = false) {
   el.readerPageJumpForm.style.display = "none";
   el.readerPageDisplay.style.display = "inline-flex";
   el.readerNav?.classList.remove("is-editing");
-  el.readerPageInput.value = String(state.currentPageIdx + 1);
+  el.readerPageInput.value = String((state.epubMode ? state.epubChapterIdx : state.currentPageIdx) + 1);
 }
 
 if (el.readerPageIndicator) {
@@ -3738,11 +4558,24 @@ function sideItem(page, labelHtml, extraClass = "") {
 function markCurrentChapter() {
   const items = el.sidePanelBody?.querySelectorAll(".side-item[data-toc]") || [];
   let current = null;
-  for (const item of items) {
-    if (Number(item.dataset.page) <= state.currentPageIdx) current = item;
+  if (state.epubMode) {
+    for (const item of items) {
+      if (Number(item.dataset.chapter) === state.epubChapterIdx) {
+        current = item;
+        break;
+      }
+      if (Number(item.dataset.chapter) <= state.epubChapterIdx) current = item;
+    }
+  } else {
+    for (const item of items) {
+      if (Number(item.dataset.page) <= state.currentPageIdx) current = item;
+    }
   }
-  items.forEach((item) => item.classList.toggle("current", item === current));
-  if (current) current.setAttribute("aria-current", "true");
+  items.forEach((item) => {
+    item.classList.toggle("current", item === current);
+    if (item === current) item.setAttribute("aria-current", "true");
+    else item.removeAttribute("aria-current");
+  });
 }
 
 async function renderSidePanel() {
@@ -3771,6 +4604,27 @@ async function renderSidePanel() {
   body.innerHTML = empty("Loading…");
   try {
     if (tab === "toc") {
+      if (state.epubMode && state.epubManifest) {
+        const entries = (state.epubManifest.toc && state.epubManifest.toc.length > 0)
+          ? state.epubManifest.toc
+          : (state.epubManifest.chapters || []).map((c) => ({
+              title: c.title,
+              chapter: c.index,
+              fragment: "",
+              level: 1,
+            }));
+        body.innerHTML = entries.length
+          ? entries
+              .map(
+                (t) =>
+                  `<button class="side-item" data-toc data-chapter="${t.chapter}" data-fragment="${escapeHtml(t.fragment || "")}"><span class="side-item-text" style="padding-left:${((t.level || 1) - 1) * 0.9}rem">${escapeHtml(t.title)}</span><span class="side-item-page">${t.chapter + 1}</span></button>`,
+              )
+              .join("")
+          : empty("This book has no table of contents.");
+        markCurrentChapter();
+        body.querySelector(".side-item.current")?.scrollIntoView({ block: "center" });
+        return;
+      }
       const toc = await loadReadingAid(doc, "toc");
       if (sidePanelTab !== tab || state.currentDoc !== doc) return;
       body.innerHTML = toc.length
@@ -3809,7 +4663,11 @@ el.readerSidePanel?.addEventListener("click", (e) => {
   }
   const item = e.target.closest(".side-item");
   if (item) {
-    goToPage(Number(item.dataset.page));
+    if (state.epubMode && item.dataset.chapter !== undefined) {
+      loadEpubChapter(Number(item.dataset.chapter), item.dataset.fragment || "");
+    } else {
+      goToPage(Number(item.dataset.page));
+    }
     // On narrow screens the panel covers the page, so get out of the way.
     if (window.matchMedia("(max-width: 768px)").matches) toggleSidePanel(false);
   }
@@ -3834,13 +4692,18 @@ if (el.readerScrubber) {
     }
   });
   el.readerScrubber.addEventListener("input", () => {
-    const page = Number(el.readerScrubber.value);
-    const chapter = chapterFor(page - 1);
+    const num = Number(el.readerScrubber.value);
     const bubble = el.readerScrubberBubble;
-    bubble.textContent = chapter ? `Page ${page} · ${chapter}` : `Page ${page}`;
+    if (state.epubMode && state.epubManifest) {
+      const ch = state.epubManifest.chapters[num - 1];
+      bubble.textContent = ch?.title ? `Chapter ${num} · ${ch.title}` : `Chapter ${num}`;
+    } else {
+      const chapter = chapterFor(num - 1);
+      bubble.textContent = chapter ? `Page ${num} · ${chapter}` : `Page ${num}`;
+    }
     bubble.hidden = false;
     const max = Number(el.readerScrubber.max) || 1;
-    let frac = max > 1 ? (page - 1) / (max - 1) : 0;
+    let frac = max > 1 ? (num - 1) / (max - 1) : 0;
     if (el.readerScrubber.dir === "rtl") frac = 1 - frac;
     bubble.style.left = `${frac * 100}%`;
   });
@@ -3890,7 +4753,11 @@ el.btnPageDarkToggle.addEventListener("click", () => {
     saveViewPrefs(state.currentDoc, { page_dark_mode: state.pageDarkMode });
   }
   updatePageDarkToggle();
-  loadCurrentPage();
+  if (state.epubMode) {
+    applyEpubStyles();
+  } else {
+    loadCurrentPage();
+  }
 });
 
 // PDF Export
@@ -4058,6 +4925,8 @@ const readerZoomState = {
   touchStartY: 0,
   swipeDeltaX: 0,
   swipeDeltaY: 0,
+  gestureAxis: null,
+  touchStartScrollTop: 0,
   lastTapTime: 0,
   hasMoved: false,
 };
@@ -4155,7 +5024,7 @@ if (el.readerContent) {
   el.readerContent.addEventListener(
     "touchstart",
     (e) => {
-      if (state.pageTurnMode === "scroll") return;
+      if (state.pageTurnMode === "scroll" || state.epubMode) return;
       if (
         e.target.closest("button") ||
         e.target.closest("input") ||
@@ -4185,6 +5054,8 @@ if (el.readerContent) {
         readerZoomState.touchStartY = e.touches[0].clientY;
         readerZoomState.swipeDeltaX = 0;
         readerZoomState.swipeDeltaY = 0;
+        readerZoomState.gestureAxis = null;
+        readerZoomState.touchStartScrollTop = el.readerContent ? el.readerContent.scrollTop : 0;
 
         if (readerZoomState.scale > 1.05) {
           readerZoomState.isPanning = true;
@@ -4200,7 +5071,7 @@ if (el.readerContent) {
   el.readerContent.addEventListener(
     "touchmove",
     (e) => {
-      if (state.pageTurnMode === "scroll") return;
+      if (state.pageTurnMode === "scroll" || state.epubMode) return;
       if (readerZoomState.isPinching && e.touches.length === 2) {
         if (e.cancelable) e.preventDefault();
         readerZoomState.hasMoved = true;
@@ -4253,8 +5124,15 @@ if (el.readerContent) {
         readerZoomState.swipeDeltaY = dy;
         if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
           readerZoomState.hasMoved = true;
-          // Prevent mobile browser gesture navigation/history back-swipes when swiping horizontally
-          if (Math.abs(dx) > Math.abs(dy) && e.cancelable) {
+          const scrolledVertically = el.readerContent && Math.abs(el.readerContent.scrollTop - readerZoomState.touchStartScrollTop) > 4;
+          if (scrolledVertically) {
+            readerZoomState.gestureAxis = "vertical";
+          } else if (readerZoomState.gestureAxis === null) {
+            // Lock the gesture direction on first clear move (matching Mac SwipePager's 1.5x bias).
+            readerZoomState.gestureAxis = Math.abs(dx) > Math.abs(dy) * 1.5 ? "horizontal" : "vertical";
+          }
+          // Only block browser horizontal gesture navigation once clearly locked horizontal.
+          if (readerZoomState.gestureAxis === "horizontal" && e.cancelable) {
             e.preventDefault();
           }
         }
@@ -4264,7 +5142,7 @@ if (el.readerContent) {
   );
 
   const handleTouchEnd = (e) => {
-    if (state.pageTurnMode === "scroll" || e.target.closest("button, input, textarea, #reader-nav")) return;
+    if (state.pageTurnMode === "scroll" || state.epubMode || e.target.closest("button, input, textarea, #reader-nav")) return;
     if (e.type === "touchcancel") {
       readerZoomState.hasMoved = true;
       readerZoomState.isPinching = false;
@@ -4293,7 +5171,8 @@ if (el.readerContent) {
       const canSwipe = state.pageTurnMode === "swipe" || state.pageTurnMode === "both";
       const absX = Math.abs(readerZoomState.swipeDeltaX);
       const absY = Math.abs(readerZoomState.swipeDeltaY);
-      if (canSwipe && absX > 32 && absX > absY * 1.2) {
+      const scrolledVertically = el.readerContent && Math.abs(el.readerContent.scrollTop - readerZoomState.touchStartScrollTop) > 8;
+      if (canSwipe && !scrolledVertically && readerZoomState.gestureAxis === "horizontal" && absX > 36 && absX > absY * 1.5) {
         readerZoomState.hasMoved = true;
         // Swipe left brings in the page on the right (next, or previous in a right-to-left book)
         stepScreen(readerZoomState.swipeDeltaX < 0 ? 1 : -1);
@@ -4643,6 +5522,20 @@ window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") highlightsModal.style.display = "none";
     return;
   }
+  if (el.handwritingModal && el.handwritingModal.style.display === "flex") {
+    if (e.key === "Escape") closeHandwritingModal();
+    return;
+  }
+  const askModal = document.getElementById("ask-modal");
+  if (askModal?.style.display === "flex") {
+    if (e.key === "Escape") closeAskModal();
+    return;
+  }
+  const meetingsModal = document.getElementById("meetings-modal");
+  if (meetingsModal?.style.display === "flex") {
+    if (e.key === "Escape") closeMeetingsModal();
+    return;
+  }
 
   if (state.currentView === "library" && el.readerView.style.display !== "flex" && !e.target.closest?.("input, textarea, select, [contenteditable]")) {
     if (e.key === "Escape" && (state.selectionMode || state.selectedDocIds.size > 0)) {
@@ -4703,7 +5596,19 @@ window.addEventListener("keydown", (e) => {
     } else if (e.key === "d") {
       el.btnPageDarkToggle.click();
     } else if (e.key === "2") {
-      toggleTwoPage();
+      if (!state.epubMode) toggleTwoPage();
+    } else if (state.epubMode && (e.key === "-" || e.key === "_")) {
+      e.preventDefault();
+      setEpubFontScale(state.epubFontScale - 0.1);
+    } else if (state.epubMode && (e.key === "=" || e.key === "+")) {
+      e.preventDefault();
+      setEpubFontScale(state.epubFontScale + 0.1);
+    } else if (state.epubMode && e.key === "[") {
+      e.preventDefault();
+      stepPage(-1);
+    } else if (state.epubMode && e.key === "]") {
+      e.preventDefault();
+      stepPage(1);
     }
   }
 });
@@ -5173,6 +6078,7 @@ function navigateToView(viewName, updateHistory = true) {
     loadVisionSettings();
     loadTaskSyncSettings();
     loadDeliverySettings();
+    loadSecuritySettings();
     loadDemoModeStatus();
     updateSettingsSystemStats();
     applyAppTheme(state.themePreference);
@@ -5534,11 +6440,38 @@ if (el.settingsBaseUrl) {
   });
 }
 
+function updateHandwritingEngineUi() {
+  const engine = el.settingsHandwritingEngine ? el.settingsHandwritingEngine.value : "remarkable";
+  if (el.settingsHandwritingLanguageGroup) {
+    el.settingsHandwritingLanguageGroup.style.display = engine === "remarkable" ? "block" : "none";
+  }
+  if (el.settingsHandwritingEngineHint) {
+    el.settingsHandwritingEngineHint.textContent =
+      engine === "vision"
+        ? "Sends rendered notebook pages to the Vision AI provider configured below for search indexing, handwritten * tasks, and reader conversion."
+        : "Uses reMarkable's built-in \"Convert to text\" cloud service for search indexing, handwritten * tasks, and reader conversion — no AI API key needed.";
+  }
+}
+
+if (el.settingsHandwritingEngine) {
+  el.settingsHandwritingEngine.addEventListener("change", updateHandwritingEngineUi);
+}
+
 async function loadVisionSettings() {
   try {
     const res = await fetch("/api/settings/vision");
     if (!res.ok) return;
     const conf = await res.json();
+
+    if (el.settingsHandwritingEngine) {
+      el.settingsHandwritingEngine.value = conf.handwriting_engine || "remarkable";
+    }
+    if (el.settingsHandwritingLanguage && conf.handwriting_language) {
+      el.settingsHandwritingLanguage.value = conf.handwriting_language;
+    }
+    state.handwritingEngine = conf.handwriting_engine || "remarkable";
+    state.handwritingLanguage = conf.handwriting_language || "en_US";
+    updateHandwritingEngineUi();
 
     if (el.settingsProvider) el.settingsProvider.value = conf.provider || "gemini";
     if (el.settingsBaseUrl) el.settingsBaseUrl.value = conf.base_url || "";
@@ -5561,7 +6494,10 @@ async function loadVisionSettings() {
           el.settingsApiKey.placeholder = "Key is set (enter new key to replace)...";
         }
       } else {
-        el.settingsKeyStatus.textContent = "No API key configured (cloud handwriting OCR inactive)";
+        el.settingsKeyStatus.textContent =
+          (conf.handwriting_engine || "remarkable") === "remarkable"
+            ? "No Vision AI key (not needed for reMarkable handwriting engine)"
+            : "No API key configured (Vision AI handwriting OCR inactive)";
         el.settingsKeyStatus.style.color = "var(--text-muted)";
       }
     }
@@ -5577,6 +6513,8 @@ if (el.btnSettingsSave) {
       model: getEffectiveModel() || "gemini-flash-lite-latest",
       api_key: el.settingsApiKey ? el.settingsApiKey.value.trim() : "",
       base_url: el.settingsBaseUrl ? el.settingsBaseUrl.value.trim() : "",
+      handwriting_engine: el.settingsHandwritingEngine ? el.settingsHandwritingEngine.value : "remarkable",
+      handwriting_language: el.settingsHandwritingLanguage ? el.settingsHandwritingLanguage.value : "en_US",
     };
 
     try {
@@ -6469,6 +7407,244 @@ if (el.btnImportFileTrigger && el.mdFileInput) {
   });
 }
 
+// --- Reader Handwriting Conversion Modal ---
+let handwritingScope = "page";
+let handwritingRequestSeq = 0;
+
+function updateHandwritingActionButtons() {
+  const hasText = Boolean(el.handwritingResultText && el.handwritingResultText.value.trim());
+  const busy = Boolean(el.btnHwScopePage && el.btnHwScopePage.disabled);
+  if (el.btnHandwritingCopy) el.btnHandwritingCopy.disabled = !hasText || busy;
+  if (el.btnHandwritingSave) el.btnHandwritingSave.disabled = !hasText || busy;
+}
+
+function setHandwritingScope(scope) {
+  handwritingScope = scope === "all" ? "all" : "page";
+  if (el.btnHwScopePage) {
+    el.btnHwScopePage.classList.toggle("active", handwritingScope === "page");
+    el.btnHwScopePage.setAttribute("aria-pressed", handwritingScope === "page" ? "true" : "false");
+  }
+  if (el.btnHwScopeAll) {
+    el.btnHwScopeAll.classList.toggle("active", handwritingScope === "all");
+    el.btnHwScopeAll.setAttribute("aria-pressed", handwritingScope === "all" ? "true" : "false");
+  }
+}
+
+function closeHandwritingModal() {
+  handwritingRequestSeq += 1;
+  if (el.handwritingModal) {
+    el.handwritingModal.style.display = "none";
+  }
+}
+
+async function runHandwritingConversion() {
+  if (!state.currentDoc || !el.handwritingModal) return;
+  const seq = ++handwritingRequestSeq;
+  const docId = state.currentDoc.id;
+  const pageIdx = state.currentPageIdx || 0;
+  const isAll = handwritingScope === "all";
+  const lang = el.handwritingLanguageSelect ? el.handwritingLanguageSelect.value : (state.handwritingLanguage || "en_US");
+
+  if (el.handwritingError) {
+    el.handwritingError.style.display = "none";
+    el.handwritingError.textContent = "";
+  }
+  if (el.handwritingStatus) {
+    el.handwritingStatus.textContent = isAll ? "Converting whole notebook…" : `Converting page ${pageIdx + 1}…`;
+  }
+  if (el.btnHwScopePage) el.btnHwScopePage.disabled = true;
+  if (el.btnHwScopeAll) el.btnHwScopeAll.disabled = true;
+  if (el.handwritingLanguageSelect) el.handwritingLanguageSelect.disabled = true;
+  if (el.btnHandwritingCopy) el.btnHandwritingCopy.textContent = "Copy";
+  updateHandwritingActionButtons();
+
+  try {
+    const url = `/api/documents/${encodeURIComponent(docId)}/pages/${pageIdx}/handwriting${isAll ? "?all=1" : ""}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language: lang }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (seq !== handwritingRequestSeq) return;
+
+    if (!res.ok) {
+      if (el.handwritingError) {
+        el.handwritingError.textContent = data.detail || `Conversion failed (${res.status})`;
+        el.handwritingError.style.display = "block";
+      }
+      if (el.handwritingStatus) el.handwritingStatus.textContent = "";
+      return;
+    }
+
+    if (isAll) {
+      const pages = Array.isArray(data.pages) ? data.pages : [];
+      const nonEmpty = pages.filter((p) => (p.text || "").trim());
+      const formatted = nonEmpty
+        .map((p) => `## Page ${(p.page_idx || 0) + 1}\n${p.text.trim()}`)
+        .join("\n\n---\n\n");
+      if (el.handwritingResultText) el.handwritingResultText.value = formatted;
+      if (el.handwritingStatus) {
+        el.handwritingStatus.textContent = nonEmpty.length
+          ? `Converted ${nonEmpty.length} of ${pages.length} page${pages.length === 1 ? "" : "s"}.`
+          : "No handwriting found in this notebook.";
+      }
+    } else {
+      const text = data.text || "";
+      if (el.handwritingResultText) el.handwritingResultText.value = text;
+      if (el.handwritingStatus) {
+        const engineLabel = data.engine === "vision" ? "Vision AI" : "reMarkable";
+        el.handwritingStatus.textContent = text.trim()
+          ? `Converted with ${engineLabel}.`
+          : "No handwriting found on this page.";
+      }
+    }
+  } catch (err) {
+    if (seq !== handwritingRequestSeq) return;
+    if (el.handwritingError) {
+      el.handwritingError.textContent = `Conversion error: ${err.message}`;
+      el.handwritingError.style.display = "block";
+    }
+    if (el.handwritingStatus) el.handwritingStatus.textContent = "";
+  } finally {
+    if (seq === handwritingRequestSeq) {
+      if (el.btnHwScopePage) el.btnHwScopePage.disabled = false;
+      if (el.btnHwScopeAll) el.btnHwScopeAll.disabled = false;
+      if (el.handwritingLanguageSelect) el.handwritingLanguageSelect.disabled = false;
+      updateHandwritingActionButtons();
+    }
+  }
+}
+
+async function openHandwritingModal() {
+  if (!state.currentDoc || !el.handwritingModal) return;
+  if (!state.handwritingLanguage || !state.handwritingEngine) {
+    try {
+      const res = await fetch("/api/settings/vision");
+      if (res.ok) {
+        const conf = await res.json();
+        state.handwritingEngine = conf.handwriting_engine || "remarkable";
+        state.handwritingLanguage = conf.handwriting_language || "en_US";
+      }
+    } catch (_) {
+      state.handwritingEngine = state.handwritingEngine || "remarkable";
+      state.handwritingLanguage = state.handwritingLanguage || "en_US";
+    }
+  }
+  const pageNum = (state.currentPageIdx || 0) + 1;
+  if (el.handwritingModalSubtitle) {
+    el.handwritingModalSubtitle.textContent = state.currentDoc.visible_name || "Notebook";
+  }
+  if (el.btnHwScopePage) {
+    el.btnHwScopePage.textContent = `This page (${pageNum})`;
+  }
+  if (el.handwritingLanguageSelect) {
+    if (state.handwritingLanguage) {
+      el.handwritingLanguageSelect.value = state.handwritingLanguage;
+    }
+    el.handwritingLanguageSelect.style.display = state.handwritingEngine === "vision" ? "none" : "";
+  }
+  if (el.handwritingResultText) {
+    el.handwritingResultText.value = "";
+  }
+  setHandwritingScope("page");
+  el.handwritingModal.style.display = "flex";
+  runHandwritingConversion();
+}
+
+if (el.btnReaderConvertText) {
+  el.btnReaderConvertText.addEventListener("click", openHandwritingModal);
+}
+if (el.btnHandwritingClose) {
+  el.btnHandwritingClose.addEventListener("click", closeHandwritingModal);
+}
+if (el.btnHandwritingCancel) {
+  el.btnHandwritingCancel.addEventListener("click", closeHandwritingModal);
+}
+if (el.handwritingModal) {
+  el.handwritingModal.addEventListener("click", (e) => {
+    if (e.target === el.handwritingModal) closeHandwritingModal();
+  });
+}
+if (el.btnHwScopePage) {
+  el.btnHwScopePage.addEventListener("click", () => {
+    if (handwritingScope !== "page") {
+      setHandwritingScope("page");
+      runHandwritingConversion();
+    }
+  });
+}
+if (el.btnHwScopeAll) {
+  el.btnHwScopeAll.addEventListener("click", () => {
+    if (handwritingScope !== "all") {
+      setHandwritingScope("all");
+      runHandwritingConversion();
+    }
+  });
+}
+if (el.handwritingLanguageSelect) {
+  el.handwritingLanguageSelect.addEventListener("change", () => {
+    runHandwritingConversion();
+  });
+}
+if (el.handwritingResultText) {
+  el.handwritingResultText.addEventListener("input", () => {
+    if (el.btnHandwritingCopy) el.btnHandwritingCopy.textContent = "Copy";
+    updateHandwritingActionButtons();
+  });
+}
+if (el.btnHandwritingCopy) {
+  el.btnHandwritingCopy.addEventListener("click", async () => {
+    const text = el.handwritingResultText ? el.handwritingResultText.value : "";
+    if (!text.trim()) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      el.handwritingResultText.select();
+      document.execCommand("copy");
+    }
+    el.btnHandwritingCopy.textContent = "Copied";
+    showToast("Converted text copied to clipboard", "success");
+  });
+}
+if (el.btnHandwritingSave) {
+  el.btnHandwritingSave.addEventListener("click", async () => {
+    if (!state.currentDoc || !el.handwritingResultText) return;
+    const text = el.handwritingResultText.value.trim();
+    if (!text) return;
+    const title = `${state.currentDoc.visible_name || "Notebook"} (text)`;
+    const parentId = state.currentDoc.parent_id || "";
+    el.btnHandwritingSave.disabled = true;
+    el.btnHandwritingSave.textContent = "Saving…";
+    try {
+      const res = await fetch("/api/documents/import-markdown", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, markdown: text, parent_id: parentId }),
+      });
+      if (res.ok) {
+        closeHandwritingModal();
+        showToast(`Saved "${title}" as a typed notebook`, "success");
+        await fetchDocuments();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        if (el.handwritingError) {
+          el.handwritingError.textContent = data.detail || "Failed to save typed notebook";
+          el.handwritingError.style.display = "block";
+        }
+      }
+    } catch (err) {
+      if (el.handwritingError) {
+        el.handwritingError.textContent = `Save error: ${err.message}`;
+        el.handwritingError.style.display = "block";
+      }
+    } finally {
+      el.btnHandwritingSave.textContent = "Save as typed notebook";
+      updateHandwritingActionButtons();
+    }
+  });
+}
+
 // Submit New Notebook
 if (el.btnNewNotebookSubmit) {
   el.btnNewNotebookSubmit.addEventListener("click", async () => {
@@ -6770,6 +7946,7 @@ if (el.btnBulkImportSubmit) {
     for (let i = 0; i < files.length; i++) {
       formData.append("files", files[i]);
     }
+    formData.append("quality_stop", document.getElementById("bulk-import-quality")?.value || "3");
     formData.append("device", el.bulkImportDevice ? el.bulkImportDevice.value : "none");
     formData.append("parent_id", el.bulkImportFolder ? el.bulkImportFolder.value : "");
 
@@ -8334,10 +9511,24 @@ document.querySelectorAll("#mac-section-tabs .mac-section-tab").forEach((btn) =>
       event.preventDefault();
     }
     if (tab === "highlights") {
+      closeAskModal(false);
+      closeMeetingsModal(false);
       openHighlightsModal();
+      updateMacSectionTabActive(tab);
+    } else if (tab === "ask") {
+      document.getElementById("highlights-modal").style.display = "none";
+      closeMeetingsModal(false);
+      openAskModal();
+      updateMacSectionTabActive(tab);
+    } else if (tab === "meetings") {
+      document.getElementById("highlights-modal").style.display = "none";
+      closeAskModal(false);
+      openMeetingsModal();
       updateMacSectionTabActive(tab);
     } else {
       document.getElementById("highlights-modal").style.display = "none";
+      closeAskModal(false);
+      closeMeetingsModal(false);
       navigateToView(tab);
     }
   });
@@ -8476,6 +9667,114 @@ document.getElementById("demo-mode-header-pill")?.addEventListener("click", () =
   }, 60);
 });
 
+// --- Security Settings (Optional API Token) ---
+let _securityState = { auth_required: false, source: "none" };
+
+function renderSecuritySettings(data) {
+  _securityState = {
+    auth_required: Boolean(data && data.auth_required),
+    source: (data && data.source) || "none",
+  };
+  if (el.securityTokenStatus) {
+    if (_securityState.source === "environment") {
+      el.securityTokenStatus.textContent = "Active — configured via RMC_API_TOKEN environment variable.";
+    } else if (_securityState.source === "database") {
+      el.securityTokenStatus.textContent = "Active — token saved in Settings. Clients need Authorization: Bearer <token>.";
+    } else {
+      el.securityTokenStatus.textContent = "No token set — open access on your local network.";
+    }
+  }
+  if (el.btnSecurityGenerateToken) {
+    el.btnSecurityGenerateToken.disabled = _securityState.source === "environment";
+    el.btnSecurityGenerateToken.textContent = _securityState.auth_required ? "Regenerate Token" : "Generate Token";
+  }
+  if (el.btnSecurityClearToken) {
+    el.btnSecurityClearToken.style.display = _securityState.source === "database" ? "inline-flex" : "none";
+  }
+}
+
+async function loadSecuritySettings() {
+  try {
+    const res = await fetch("/api/settings/security");
+    if (!res.ok) return;
+    renderSecuritySettings(await res.json());
+  } catch (e) {
+    console.debug("Failed to load security settings", e);
+  }
+}
+
+if (el.btnSecurityGenerateToken) {
+  el.btnSecurityGenerateToken.addEventListener("click", async () => {
+    if (_securityState.auth_required) {
+      if (!confirm("Generate a new API token? Existing clients using the previous token will need to update it.")) {
+        return;
+      }
+    }
+    el.btnSecurityGenerateToken.disabled = true;
+    try {
+      const res = await fetch("/api/settings/security/token", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.detail || "Failed to generate API token", "error");
+        return;
+      }
+      renderSecuritySettings(data);
+      if (el.securityTokenValue) el.securityTokenValue.textContent = data.token || "";
+      if (el.securityTokenReveal) el.securityTokenReveal.style.display = "block";
+      showToast("API token generated — copy it now", "success");
+    } catch (e) {
+      showToast("Failed to generate API token", "error");
+    } finally {
+      el.btnSecurityGenerateToken.disabled = _securityState.source === "environment";
+    }
+  });
+}
+
+if (el.btnSecurityCopyToken) {
+  el.btnSecurityCopyToken.addEventListener("click", async () => {
+    const val = el.securityTokenValue ? el.securityTokenValue.textContent : "";
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      showToast("API token copied to clipboard", "success");
+    } catch (_) {
+      showToast("Could not copy automatically — select the token text to copy", "info");
+    }
+  });
+}
+
+if (el.btnSecurityDismissToken) {
+  el.btnSecurityDismissToken.addEventListener("click", () => {
+    if (el.securityTokenValue) el.securityTokenValue.textContent = "";
+    if (el.securityTokenReveal) el.securityTokenReveal.style.display = "none";
+  });
+}
+
+if (el.btnSecurityClearToken) {
+  el.btnSecurityClearToken.addEventListener("click", async () => {
+    if (!confirm("Clear the API token? Anyone who can reach this server will have open access without a token.")) {
+      return;
+    }
+    el.btnSecurityClearToken.disabled = true;
+    try {
+      const res = await fetch("/api/settings/security/token", { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.detail || "Failed to clear API token", "error");
+        return;
+      }
+      if (el.securityTokenValue) el.securityTokenValue.textContent = "";
+      if (el.securityTokenReveal) el.securityTokenReveal.style.display = "none";
+      renderSecuritySettings(data);
+      showToast("API token cleared", "success");
+    } catch (_) {
+      showToast("Failed to clear API token", "error");
+    } finally {
+      el.btnSecurityClearToken.disabled = false;
+    }
+  });
+}
+
 // --- Initialization & Routing ---
 setViewMode(state.viewMode);
 fetchStatus();
@@ -8508,3 +9807,162 @@ function restoreViewFromLocation() {
 
 window.addEventListener("popstate", restoreViewFromLocation);
 restoreViewFromLocation();
+
+// --- Ask your notes ---
+function openAskModal() {
+  const modal = document.getElementById("ask-modal");
+  if (!modal) return;
+  modal.style.display = "flex";
+  document.getElementById("ask-input")?.focus();
+}
+
+function closeAskModal(restoreTab = true) {
+  const modal = document.getElementById("ask-modal");
+  if (modal) modal.style.display = "none";
+  if (restoreTab && typeof updateMacSectionTabActive === "function") {
+    updateMacSectionTabActive(state.currentView);
+  }
+}
+
+async function submitAskQuestion(event) {
+  event.preventDefault();
+  const input = document.getElementById("ask-input");
+  const submitBtn = document.getElementById("btn-ask-submit");
+  const statusEl = document.getElementById("ask-status");
+  const resultEl = document.getElementById("ask-result");
+  const answerEl = document.getElementById("ask-answer");
+  const sourcesWrap = document.getElementById("ask-sources-wrap");
+  const sourcesEl = document.getElementById("ask-sources");
+  const question = (input?.value || "").trim();
+  if (!question || !statusEl || !resultEl || !answerEl || !sourcesWrap || !sourcesEl) return;
+
+  if (submitBtn) submitBtn.disabled = true;
+  statusEl.className = "ask-status";
+  statusEl.textContent = "Searching notes and asking AI…";
+  statusEl.style.display = "block";
+  resultEl.style.display = "none";
+
+  try {
+    const res = await fetch("/api/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || `HTTP ${res.status}`);
+    }
+    statusEl.style.display = "none";
+    answerEl.textContent = data.answer || "";
+    const sources = Array.isArray(data.sources) ? data.sources : [];
+    if (sources.length) {
+      sourcesEl.innerHTML = sources
+        .map(
+          (s) =>
+            `<button type="button" class="ask-source-item" data-doc-id="${escapeHtml(s.doc_id || "")}" data-page="${Number(s.page_idx) || 0}">
+              <div class="ask-source-header">
+                <span class="ask-source-title">${escapeHtml(s.title || s.doc_id || "Document")}</span>
+                <span class="ask-source-page">p. ${(Number(s.page_idx) || 0) + 1}</span>
+              </div>
+              <div class="ask-source-snippet">${escapeHtml(s.snippet || "")}</div>
+            </button>`,
+        )
+        .join("");
+      sourcesWrap.style.display = "block";
+    } else {
+      sourcesEl.innerHTML = "";
+      sourcesWrap.style.display = "none";
+    }
+    resultEl.style.display = "block";
+  } catch (err) {
+    statusEl.className = "ask-status is-error";
+    statusEl.textContent = err?.message || "Could not answer right now.";
+    statusEl.style.display = "block";
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+  }
+}
+
+document.getElementById("btn-ask-toggle")?.addEventListener("click", openAskModal);
+document.getElementById("btn-ask-close")?.addEventListener("click", () => closeAskModal());
+document.getElementById("ask-modal")?.addEventListener("click", (e) => {
+  if (e.target.id === "ask-modal") closeAskModal();
+});
+document.getElementById("ask-form")?.addEventListener("submit", submitAskQuestion);
+document.getElementById("ask-sources")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-doc-id]");
+  if (!btn || !btn.dataset.docId) return;
+  closeAskModal();
+  openReader(btn.dataset.docId, Number(btn.dataset.page || 0));
+});
+
+// --- Meetings list ---
+function formatMeetingDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function closeMeetingsModal(restoreTab = true) {
+  const modal = document.getElementById("meetings-modal");
+  if (modal) modal.style.display = "none";
+  if (restoreTab && typeof updateMacSectionTabActive === "function") {
+    updateMacSectionTabActive(state.currentView);
+  }
+}
+
+async function loadMeetingsList() {
+  const listEl = document.getElementById("meetings-list");
+  if (!listEl) return;
+  listEl.innerHTML = `<p class="side-empty">Loading meetings…</p>`;
+  try {
+    const res = await fetch("/api/meetings");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const meetings = await res.json();
+    if (!Array.isArray(meetings) || !meetings.length) {
+      listEl.innerHTML = `<p class="side-empty">No meetings yet. Meetings sent from your Mac or Android app appear here.</p>`;
+      return;
+    }
+    listEl.innerHTML = meetings
+      .map((m) => {
+        const status = m.status || "processing";
+        const openBtn = m.doc_id
+          ? `<button type="button" class="btn btn-sm btn-primary" data-meeting-doc="${escapeHtml(m.doc_id)}">Open notes</button>`
+          : "";
+        return `<div class="meeting-row">
+          <div class="meeting-row-main">
+            <div class="meeting-row-title">${escapeHtml(m.title || m.id)}</div>
+            <div class="meeting-row-meta">${escapeHtml(formatMeetingDate(m.started_at))}</div>
+          </div>
+          <div class="meeting-row-actions">
+            <span class="meeting-status-badge status-${escapeHtml(status)}">${escapeHtml(status)}</span>
+            ${openBtn}
+          </div>
+        </div>`;
+      })
+      .join("");
+  } catch (err) {
+    listEl.innerHTML = `<p class="side-empty">Couldn't load meetings: ${escapeHtml(err?.message || "unknown error")}</p>`;
+  }
+}
+
+async function openMeetingsModal() {
+  const modal = document.getElementById("meetings-modal");
+  if (!modal) return;
+  modal.style.display = "flex";
+  await loadMeetingsList();
+}
+
+document.getElementById("btn-meetings-toggle")?.addEventListener("click", openMeetingsModal);
+document.getElementById("btn-meetings-close")?.addEventListener("click", () => closeMeetingsModal());
+document.getElementById("btn-meetings-refresh")?.addEventListener("click", loadMeetingsList);
+document.getElementById("meetings-modal")?.addEventListener("click", (e) => {
+  if (e.target.id === "meetings-modal") closeMeetingsModal();
+});
+document.getElementById("meetings-list")?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-meeting-doc]");
+  if (!btn || !btn.dataset.meetingDoc) return;
+  closeMeetingsModal();
+  openReader(btn.dataset.meetingDoc, 0);
+});

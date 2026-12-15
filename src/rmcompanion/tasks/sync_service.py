@@ -882,14 +882,14 @@ class TaskSyncService:
     # Tablet Notebook Maintenance (via reMarkable sync15 API)
     # ------------------------------------------------------------------
 
-    async def _ensure_folder(self, folder_name: str) -> str:
+    async def ensure_folder(self, folder_name: str) -> str:
         """Find or create a folder on local DB and reMarkable Cloud."""
         clean = folder_name.strip()
         if not clean:
             return ""
         folders = self.db.list_documents(file_type="collection", include_deleted=False)
         for f in folders:
-            if f.get("visible_name", "").lower() == clean.lower():
+            if f.get("parent_id") != "trash" and f.get("visible_name", "").lower() == clean.lower():
                 return f["id"]
 
         folder = self.editor.create_folder(name=clean, parent_id="")
@@ -944,7 +944,7 @@ class TaskSyncService:
                 continue
             title = (sl.notebook_title or sl.external_list_name or "Tasks").strip()
             folder_name = self._resolve_list_folder_name(cfg, sl)
-            parent_id = await self._ensure_folder(folder_name) if folder_name else ""
+            parent_id = await self.ensure_folder(folder_name) if folder_name else ""
             tasks = select_tasks_for_notebook(
                 self.db.list_tasks_for_external_list(sl.provider, sl.external_list_id)
             )

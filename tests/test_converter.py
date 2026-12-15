@@ -91,3 +91,75 @@ def test_converter_job_eviction(tmp_path):
 
     # Length of jobs should never exceed MAX_CONVERSION_JOBS
     assert len(converter._jobs) == converter.MAX_CONVERSION_JOBS
+
+
+def test_shared_converter_profiles():
+    import json
+    from dataclasses import asdict
+    from pathlib import Path
+
+    from rmcompanion.converter.engine import DEVICE_SPECS
+
+    shared = json.loads((Path(__file__).parents[1] / "docs/converter-profiles.json").read_text())
+    assert DEVICE_SPECS == shared["devices"]
+    assert list(QUALITY_PROFILES) == [p["stop"] for p in shared["stops"]]
+    for stop in shared["stops"]:
+        profile = asdict(QUALITY_PROFILES[stop["stop"]])
+        profile.pop("description")
+        assert profile == stop
+
+
+def sample_images():
+    import base64
+
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 32, 24), False)
+    pix.set_rect(pix.irect, (120, 200, 10))
+    return {
+        "jpg": pix.tobytes("jpeg"),
+        "png": pix.tobytes("png"),
+        "webp": base64.b64decode("UklGRjIAAABXRUJQVlA4ICYAAADwAgCdASogABgAPpFEnUqlo6KhqAgAsBIJaQAASybQAAD+8SAAAA=="),
+    }
+
+
+def test_image_conversion(tmp_path):
+    from rmcompanion.config import Settings
+
+    converter = ConverterEngine(settings=Settings(data_dir=tmp_path))
+    for ext, data in sample_images().items():
+        pdf = converter.convert_sync(data, ext, quality_stop=1, device="rm2", split_spreads=True)
+        with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+            assert len(doc) == 1
+            xref, _, w, h, bpc = doc[0].get_images()[0][:5]
+            assert (w, h, bpc) == (1600, 1200, 8)
+            assert pymupdf.Pixmap(doc, xref).n == 1
+
+    # Color device preserves RGB output.
+    pdf_color = converter.convert_sync(sample_images()["png"], "png", quality_stop=3, device="paper_pro")
+    with pymupdf.open(stream=pdf_color, filetype="pdf") as doc:
+        assert len(doc) == 1
+        xref = doc[0].get_images()[0][0]
+        assert pymupdf.Pixmap(doc, xref).n == 3
+
+
+def test_image_import(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from rmcompanion.config import Settings
+    from rmcompanion.web.app import create_app
+
+    app = create_app(settings=Settings(data_dir=tmp_path))
+    images = sample_images()
+    with TestClient(app) as client:
+        files = [("files", (f"sample.{ext}", data)) for ext, data in images.items()]
+        result = client.post("/api/documents/bulk-import", files=files).json()
+        assert result["errors"] == []
+        assert len(result["imported"]) == 3
+        for entry in result["imported"]:
+            assert entry["type"] == "pdf" and entry["optimized"]
+            assert app.state.db.get_document(entry["id"])["page_count"] == 1
+
+        res = client.post("/api/converter/upload", files={"file": ("pic.JPEG", images["jpg"])},
+                          data={"profile": "rm1", "quality_stop": "2"})
+        assert res.status_code == 200
+        job = app.state.converter_engine.get_job(res.json()["job_id"])
+        assert job["device"] == "rm1" and job["quality_stop"] == 2

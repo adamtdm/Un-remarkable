@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8099
     log_level: str = "INFO"
+    api_token: str = Field(default="", repr=False)
 
     # Background sync settings
     sync_interval_seconds: int = 120
@@ -72,6 +73,8 @@ class Settings(BaseSettings):
         default="gemini-flash-lite-latest",
         validation_alias=AliasChoices("RMC_VISION_MODEL", "VISION_MODEL", "GEMINI_MODEL"),
     )
+    handwriting_engine: str = "remarkable"
+    handwriting_language: str = "en_US"
 
     # reMarkable Cloud endpoints (overrideable for tests or proxying)
     rm_auth_host: str = "https://webapp-prod.cloud.remarkable.engineering"

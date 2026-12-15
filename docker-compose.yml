@@ -18,6 +18,7 @@ services:
       - RMC_TASK_ENGINE=${RMC_TASK_ENGINE:-true}
       - RMC_TASKS_NOTEBOOK_SYNC=${RMC_TASKS_NOTEBOOK_SYNC:-true}
       - RMC_LOG_LEVEL=${RMC_LOG_LEVEL:-INFO}
+      - RMC_API_TOKEN=${RMC_API_TOKEN:-}
       # Vision OCR & Handwriting extraction settings (pulled live by container)
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - RMC_GEMINI_API_KEY=${RMC_GEMINI_API_KEY:-}

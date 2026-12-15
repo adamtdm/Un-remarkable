@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.utilities.types import Image
 
 from rmcompanion import __version__
+from rmcompanion.cloud.client import RMCloudClient
 from rmcompanion.config import Settings, get_settings
 from rmcompanion.editor.notebook_editor import NotebookEditor
+from rmcompanion.intelligence.ask import ask_notes as run_ask_notes
+from rmcompanion.intelligence.handwriting import HandwritingConverter
+from rmcompanion.intelligence.meetings import Segment, format_transcript_segments
+from rmcompanion.intelligence.provider import NoAIProviderError
 from rmcompanion.intelligence.task_extractor import TaskExtractor
 from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
@@ -29,6 +35,7 @@ def create_mcp_server(
     task_extractor: TaskExtractor | None = None,
     notebook_editor: NotebookEditor | None = None,
     task_sync_service: Any = None,
+    handwriting_converter: HandwritingConverter | None = None,
     settings: Settings | None = None,
 ) -> MCPServer:
     """Create and configure MCPServer instance with all reMarkable tools."""
@@ -40,6 +47,10 @@ def create_mcp_server(
         db=app_db,
         blob_store=app_blobs,
         task_extractor=task_extractor,
+    )
+    app_handwriting = handwriting_converter or HandwritingConverter(
+        app_db, app_blobs, getattr(sync_engine, "client", None) or RMCloudClient(settings=app_settings),
+        app_exporter, app_settings, demo_mode_fn=lambda: bool(getattr(sync_engine, "demo_mode", False)),
     )
 
     # Write tools are async so cloud pushes can be scheduled on the running event loop.
@@ -173,6 +184,40 @@ def create_mcp_server(
         }
 
     @server.tool(
+        name="convert_handwriting",
+        description="Convert handwriting on a notebook page or an entire notebook to text.",
+    )
+    async def convert_handwriting(
+        doc_id: str,
+        page_idx: int = 0,
+        all_pages: bool = False,
+        language: str = "",
+    ) -> dict[str, Any]:
+        """Convert handwritten strokes on a notebook page or entire notebook to text.
+
+        Args:
+            doc_id: UUID of the document.
+            page_idx: 0-based page index (ignored when all_pages is True).
+            all_pages: When True, convert every non-deleted page in the notebook.
+            language: Optional language code such as en_US, en_GB, de_DE (default: the app's setting).
+        """
+        if app_db.is_excluded_from_search(doc_id):
+            raise ValueError(f"Document with ID {doc_id} is excluded from AI access")
+
+        doc = app_db.get_document(doc_id)
+        if not doc or doc.get("deleted"):
+            raise ValueError(f"Document with ID {doc_id} was not found")
+
+        pages, engine = await app_handwriting.convert_document(
+            doc_id, None if all_pages else page_idx, language=language,
+        )
+        result = {"doc_id": doc_id, "name": doc["visible_name"], "engine": engine}
+        if all_pages:
+            parts = [f"## Page {p['page_idx'] + 1}\n{p['text']}" for p in pages if p["text"]]
+            return {**result, "pages": pages, "text": "\n\n".join(parts)}
+        return {**result, **pages[0]}
+
+    @server.tool(
         name="get_page_image",
         description="Render a page as a high-resolution PNG image for visual inspection and handwriting OCR.",
     )
@@ -202,7 +247,7 @@ def create_mcp_server(
                 """
                 SELECT id, visible_name, type, file_type, last_modified, updated_at
                 FROM documents
-                WHERE deleted = 0
+                WHERE deleted = 0 AND id NOT IN trashed_documents
                 ORDER BY updated_at DESC, last_modified DESC
                 LIMIT ?
                 """,
@@ -429,11 +474,103 @@ def create_mcp_server(
         """
         res = app_editor.delete_document(doc_id=doc_id)
         if sync_engine:
-            deleted_ids = res.get("deleted_ids") or [doc_id]
-            if len(deleted_ids) > 1 and hasattr(sync_engine, "delete_remote_documents"):
-                sync_engine.spawn(sync_engine.delete_remote_documents(deleted_ids))
-            else:
-                sync_engine.spawn(sync_engine.delete_remote_document(doc_id))
+            sync_engine.spawn(sync_engine.delete_remote_document(doc_id))
         return res
+
+    @server.tool(
+        name="ask_notes",
+        description="Answer a question from the user's notes and PDFs, citing documents and pages (runs Ask).",
+    )
+    async def ask_notes(question: str) -> dict[str, Any]:
+        """Answer a question using indexed notes and PDFs.
+
+        Args:
+            question: The question to answer.
+        """
+        if not question or not question.strip():
+            raise ValueError("Question must not be empty")
+        try:
+            res = await run_ask_notes(app_db, question)
+        except NoAIProviderError as exc:
+            raise ValueError(str(exc)) from exc
+        return {
+            "answer": res["answer"],
+            "sources": [
+                {
+                    "doc_id": s["doc_id"],
+                    "name": s["title"],
+                    "page_idx": s["page_idx"],
+                    "excerpt": s["snippet"],
+                }
+                for s in res["sources"]
+            ],
+        }
+
+    @server.tool(
+        name="list_meetings",
+        description="Meetings processed by the companion, newest first.",
+    )
+    def list_meetings(limit: int = 20) -> list[dict[str, Any]]:
+        """List meetings, newest first.
+
+        Args:
+            limit: How many meetings to return (default 20).
+        """
+        out: list[dict[str, Any]] = []
+        for row in app_db.list_meetings(limit=max(1, limit)):
+            duration = 0
+            try:
+                started = datetime.fromisoformat(row["started_at"])
+                ended = datetime.fromisoformat(row["ended_at"])
+                duration = max(0, int((ended - started).total_seconds()))
+            except (TypeError, ValueError):
+                pass
+            item: dict[str, Any] = {
+                "meeting_id": row["id"],
+                "title": row["title"],
+                "started": row["started_at"],
+                "duration_seconds": duration,
+                "status": row["status"],
+                "has_ai_notes": row["status"] == "done",
+            }
+            if row.get("doc_id"):
+                item["doc_id"] = row["doc_id"]
+            out.append(item)
+        return out
+
+    @server.tool(
+        name="get_meeting",
+        description="A recorded meeting's AI notes, typed notes and transcript.",
+    )
+    def get_meeting(meeting_id: str) -> dict[str, Any]:
+        """Get full details for a meeting.
+
+        Args:
+            meeting_id: Meeting ID.
+        """
+        meeting = app_db.get_meeting(meeting_id)
+        if not meeting:
+            raise ValueError("No such meeting")
+        segments = [
+            Segment(speaker=s["speaker"], start=float(s["start"]), text=s["text"])
+            for s in (meeting.get("transcript") or [])
+            if isinstance(s, dict) and s.get("speaker") and s.get("text")
+        ]
+        result: dict[str, Any] = {
+            "meeting_id": meeting["id"],
+            "title": meeting["title"],
+            "started": meeting["started_at"],
+            "status": meeting["status"],
+            "ai_notes": meeting.get("markdown") or "",
+            "my_notes": meeting.get("notes") or "",
+            "transcript": format_transcript_segments(segments),
+        }
+        if meeting.get("summary") is not None:
+            result["summary"] = meeting["summary"]
+        if meeting.get("doc_id"):
+            result["doc_id"] = meeting["doc_id"]
+        if meeting.get("error"):
+            result["error"] = meeting["error"]
+        return result
 
     return server

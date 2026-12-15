@@ -31,9 +31,16 @@ from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from rmcompanion import __version__
+from rmcompanion.capabilities import CAPABILITIES
 from rmcompanion.cloud.auth import AuthManager
 from rmcompanion.config import Settings
-from rmcompanion.converter.engine import QUALITY_PROFILES, ConverterEngine
+from rmcompanion.converter.engine import (
+    DEVICE_SPECS,
+    IMAGE_TYPES,
+    QUALITY_PROFILES,
+    ConverterEngine,
+)
 from rmcompanion.delivery.manager import DeliveryManager
 from rmcompanion.delivery.models import DeliverySettings
 from rmcompanion.delivery.rss_directory import (
@@ -53,6 +60,13 @@ from rmcompanion.reading import (
     highlights_markdown,
     table_of_contents,
 )
+from rmcompanion.render.epub import (
+    EPUB_ITEM_CSP,
+    EpubLimitError,
+    EpubPathError,
+    read_epub_item,
+    read_epub_manifest,
+)
 from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
 from rmcompanion.store.db import Database
@@ -61,6 +75,7 @@ from rmcompanion.task_role import task_role_lock
 from rmcompanion.tasks.handover import TaskStore
 from rmcompanion.tasks.models import ProviderKind, RoutingTarget
 from rmcompanion.tasks.sync_service import TaskSyncService
+from rmcompanion.web.intelligence import intelligence_router
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +153,8 @@ class VisionSettingsRequest(BaseModel):
     model: str = "gemini-flash-lite-latest"
     base_url: str = ""
     force_refresh: bool = False
+    handwriting_engine: str | None = None
+    handwriting_language: str | None = None
 
 
 class CreateNotebookRequest(BaseModel):
@@ -273,6 +290,7 @@ def get_router(
         task_extractor=task_extractor,
         settings=settings,
     )
+    r.include_router(intelligence_router(tss))
     demo = demo_manager or DemoManager(
         db=db,
         blob_store=blob_store,
@@ -289,9 +307,22 @@ def get_router(
         )
 
     @r.get("/status")
-    async def get_status() -> dict[str, Any]:
+    async def get_status(request: Request) -> dict[str, Any]:
         """System status, sync state, and auth status. Polled by the Docker healthcheck, so keep it cheap."""
-        return {"sync": sync_engine.status, "demo_mode": sync_engine.demo_mode}
+        sync = sync_engine.status
+        if request.state.auth_required and not request.state.authenticated:
+            # Discovery must not reveal document names, file paths or upstream errors.
+            sync.update(progress={}, last_error="", last_root_hash="")
+        return {
+            "contract": 1,
+            "app": "container",
+            "version": __version__,
+            "auth_required": request.state.auth_required,
+            "engine": db.task_engine_enabled,
+            "capabilities": list(CAPABILITIES),
+            "sync": sync,
+            "demo_mode": sync_engine.demo_mode,
+        }
 
     @r.get("/demo")
     def get_demo_status() -> dict[str, Any]:
@@ -337,15 +368,23 @@ def get_router(
     @r.get("/documents")
     def list_documents(
         parent_id: str = "",
+        parent: str | None = None,
         include_deleted: bool = False,
         file_type: str | None = None,
         type: str | None = None,
+        pinned: bool | None = None,
         all: bool = False,
     ) -> list[dict[str, Any]]:
         """List documents in a given folder, or across all folders when all=true."""
-        pid: str | None = None if all else (parent_id if parent_id else "")
+        effective_parent = parent if parent is not None else parent_id
+        pid: str | None = None if all else (effective_parent if effective_parent else "")
         effective_file_type = file_type or type
-        return db.list_documents(parent_id=pid, include_deleted=include_deleted, file_type=effective_file_type)
+        return db.list_documents(
+            parent_id=pid,
+            include_deleted=include_deleted,
+            file_type=effective_file_type,
+            pinned=pinned,
+        )
 
     @r.get("/documents/continue-reading")
     def continue_reading(limit: int = 10) -> dict[str, Any]:
@@ -422,16 +461,12 @@ def get_router(
 
     @r.delete("/documents/{doc_id}")
     async def delete_document(doc_id: str) -> dict[str, Any]:
-        """Soft delete a document or folder (plus descendants) and remove from reMarkable Cloud."""
+        """Move a document or folder to Trash and push to reMarkable Cloud."""
         if not editor:
             raise HTTPException(status_code=503, detail="Notebook editor not available")
         try:
             res = editor.delete_document(doc_id)
-            deleted_ids = res.get("deleted_ids") or [doc_id]
-            if len(deleted_ids) > 1 and hasattr(sync_engine, "delete_remote_documents"):
-                sync_engine.spawn(sync_engine.delete_remote_documents(deleted_ids))
-            else:
-                sync_engine.spawn(sync_engine.delete_remote_document(doc_id))
+            sync_engine.spawn(sync_engine.move_remote_document(doc_id, "trash"))
             return {"status": "ok", "result": res}
         except FileNotFoundError as e:
             raise HTTPException(status_code=404, detail=str(e))
@@ -455,6 +490,8 @@ def get_router(
         doc = db.get_document(doc_id)
         if not doc:
             raise HTTPException(status_code=404, detail="Document not found")
+        # Older clients use deleted to identify items moved to Trash.
+        doc["deleted"] = doc["deleted"] or doc["parent_id"] == "trash"
         versions = db.list_versions(doc_id)
         doc["versions"] = versions
         doc.update(db.get_view_prefs(doc_id))
@@ -482,6 +519,56 @@ def get_router(
         if not doc:
             raise HTTPException(status_code=404, detail="Document not found")
         return doc
+
+    def _epub_blob_path(doc: dict[str, Any]) -> Path:
+        files = {f["file_id"]: f["blob_hash"] for f in doc.get("files", [])}
+        epub_key = next((k for k in files if k.endswith(".epub")), None)
+        if not epub_key or not blob_store.has(files[epub_key]):
+            raise HTTPException(status_code=404, detail="EPUB file not found for this document")
+        path = blob_store.get_path(files[epub_key])
+        if not path or not path.is_file():
+            raise HTTPException(status_code=404, detail="EPUB file missing from blob store")
+        return path
+
+    @r.get("/documents/{doc_id}/epub/manifest")
+    async def get_epub_manifest(doc_id: str) -> dict[str, Any]:
+        """Return spine chapters, table of contents, and proportional chapter weights for an EPUB."""
+        doc = _doc_or_404(doc_id)
+        epub_path = _epub_blob_path(doc)
+        has_pdf = any(f["file_id"].endswith(".pdf") and blob_store.has(f["blob_hash"]) for f in doc.get("files", []))
+        try:
+            manifest = await asyncio.to_thread(read_epub_manifest, epub_path)
+        except EpubLimitError as e:
+            raise HTTPException(status_code=413, detail=str(e))
+        except (ValueError, FileNotFoundError) as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        return {**manifest, "has_pdf": has_pdf}
+
+    @r.get("/documents/{doc_id}/epub/item")
+    async def get_epub_item(doc_id: str, path: str = Query(..., min_length=1)) -> Response:
+        """Serve a single sanitised EPUB resource (XHTML, CSS, image, font) with restrictive CSP."""
+        doc = _doc_or_404(doc_id)
+        epub_path = _epub_blob_path(doc)
+        try:
+            content, media_type = await asyncio.to_thread(read_epub_item, epub_path, doc_id, path)
+        except EpubPathError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except EpubLimitError as e:
+            raise HTTPException(status_code=413, detail=str(e))
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="EPUB item not found")
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={
+                "Content-Security-Policy": EPUB_ITEM_CSP,
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Cache-Control": "private, max-age=300",
+            },
+        )
 
     @r.get("/documents/{doc_id}/toc")
     async def get_toc(doc_id: str) -> dict[str, Any]:
@@ -795,8 +882,9 @@ def get_router(
         manga_mode: bool = Form(False),
         device: str = Form("paper_pro"),
         parent_id: str = Form(""),
+        profile: str | None = Form(None),
     ) -> dict[str, Any]:
-        """Upload and convert an external file (PDF, EPUB, CBZ)."""
+        """Upload and convert an external document or image."""
         if not converter_engine:
             raise HTTPException(status_code=503, detail="Converter engine not initialized")
         try:
@@ -807,7 +895,7 @@ def get_router(
                 quality_stop=quality_stop,
                 split_spreads=split_spreads,
                 manga_mode=manga_mode,
-                device=device,
+                device=profile or device,
                 parent_id=parent_id,
             )
             return {"ok": True, "job_id": job_id}
@@ -1158,8 +1246,10 @@ def get_router(
 
     @r.get("/settings/vision")
     def get_vision_settings() -> dict[str, Any]:
-        """Get vision provider settings with container environment fallback (API key masked)."""
+        """Get vision provider and handwriting OCR settings with container environment fallback (API key masked)."""
+        from rmcompanion.intelligence.handwriting import HANDWRITING_LANGUAGES
         from rmcompanion.intelligence.provider import get_effective_vision_config
+
         conf = get_effective_vision_config(db, settings=settings)
         key = conf.get("api_key", "")
         masked = f"{key[:4]}...{key[-4:]}" if len(key) > 8 else ("****" if key else "")
@@ -1170,11 +1260,15 @@ def get_router(
             "api_key_masked": masked,
             "api_key_source": conf.get("api_key_source", "none"),
             "base_url": conf.get("base_url", ""),
+            "handwriting_engine": conf.get("handwriting_engine", "remarkable"),
+            "handwriting_language": conf.get("handwriting_language", "en_US"),
+            "handwriting_languages": [{"code": code, "name": name} for code, name in HANDWRITING_LANGUAGES],
         }
 
     @r.post("/settings/vision")
     def save_vision_settings(payload: VisionSettingsRequest) -> dict[str, Any]:
-        """Save vision provider settings."""
+        """Save vision provider and handwriting OCR settings."""
+        from rmcompanion.intelligence.handwriting import HANDWRITING_LANGUAGES
         from rmcompanion.intelligence.provider import (
             get_effective_vision_config,
             get_vision_provider,
@@ -1182,6 +1276,13 @@ def get_router(
         effective = get_effective_vision_config(db, settings=settings)
         provider_name = payload.provider.lower().strip() or "gemini"
         base_url = _validated_base_url(payload.base_url)
+
+        hw_engine = (payload.handwriting_engine or effective["handwriting_engine"]).strip().lower()
+        hw_lang = (payload.handwriting_language or effective["handwriting_language"]).strip()
+        if hw_engine not in ("remarkable", "vision"):
+            raise HTTPException(status_code=400, detail="Choose remarkable or vision for the handwriting engine.")
+        if hw_lang not in dict(HANDWRITING_LANGUAGES):
+            raise HTTPException(status_code=400, detail="Unsupported handwriting language.")
 
         curr_raw = db.get_state("vision_settings", "")
         existing_key = ""
@@ -1203,13 +1304,21 @@ def get_router(
             "api_key": final_key,
             "model": payload.model.strip() or "gemini-flash-lite-latest",
             "base_url": base_url,
+            "handwriting_engine": hw_engine,
+            "handwriting_language": hw_lang,
         }
         db.set_state("vision_settings", json.dumps(conf))
 
         if task_extractor:
             task_extractor.vision_provider = get_vision_provider(db, settings=settings)
 
-        return {"ok": True, "provider": conf["provider"], "model": conf["model"]}
+        return {
+            "ok": True,
+            "provider": conf["provider"],
+            "model": conf["model"],
+            "handwriting_engine": conf["handwriting_engine"],
+            "handwriting_language": conf["handwriting_language"],
+        }
 
     @r.post("/settings/vision/test")
     async def test_vision_settings(payload: VisionSettingsRequest) -> dict[str, Any]:
@@ -1506,6 +1615,10 @@ def get_router(
                     await asyncio.to_thread(text_indexer.index_document, doc_id, doc_hash)
                 except Exception as e:
                     logger.warning("Error re-indexing %s during rescan: %s", doc_id, e)
+                try:
+                    await text_indexer.index_handwriting(doc_id)
+                except Exception as e:
+                    logger.warning("Error indexing handwriting for %s during rescan: %s", doc_id, e)
 
             # Warm thumbnail in authentic colors
             if exporter:
@@ -1692,16 +1805,19 @@ def get_router(
 
                 cloud_upload = (not sync_engine.demo_mode) and sync_engine.auth.tokens.is_authenticated
 
-                optimize = device in {"paper_pro", "rm2", "rm1"} and ext in {"pdf", "epub", "cbz"} and converter_engine
+                # Images always need a PDF wrapper, including drag-and-drop ("none").
+                optimize = ext in IMAGE_TYPES or (device in DEVICE_SPECS and ext in {"pdf", "epub", "cbz"})
                 if optimize or ext in {"pdf", "epub"}:
                     data, ftype = content, ext
                     if optimize:
+                        if not converter_engine:
+                            raise ValueError("Converter engine not initialized")
                         data = await asyncio.to_thread(
                             converter_engine.convert_sync,
                             input_source=content,
                             input_type=ext,
                             quality_stop=quality_stop,
-                            device=device,
+                            device=device if device in DEVICE_SPECS else "paper_pro",
                         )
                         ftype = "pdf"
                     entry = {"file": orig_name, "type": ftype, "optimized": bool(optimize)}

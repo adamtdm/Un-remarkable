@@ -12,6 +12,8 @@ from rmcompanion.cloud.auth import AuthManager
 from rmcompanion.cloud.client import RMCloudClient
 from rmcompanion.config import get_settings
 from rmcompanion.index.text_indexer import TextIndexer
+from rmcompanion.intelligence.handwriting import HandwritingConverter
+from rmcompanion.intelligence.provider import get_vision_provider
 from rmcompanion.mcp.server import create_mcp_server
 from rmcompanion.render.exporter import Exporter
 from rmcompanion.store.blob_store import BlobStore
@@ -50,16 +52,26 @@ def cmd_sync(args: argparse.Namespace) -> None:
         blob_store = BlobStore(settings=settings)
         auth = AuthManager(settings=settings)
         client = RMCloudClient(auth=auth, settings=settings)
-        text_indexer = TextIndexer(db=db, blob_store=blob_store)
+        exporter = Exporter(db=db, blob_store=blob_store, settings=settings)
+        converter = HandwritingConverter(db, blob_store, client, exporter)
+        text_indexer = TextIndexer(db, blob_store, converter)
         engine = SyncEngine(
             client=client,
             db=db,
             blob_store=blob_store,
             auth=auth,
             settings=settings,
+            exporter=exporter,
             on_doc_indexed=text_indexer.index_document,
+            on_pages_changed=text_indexer.index_changed_pages,
         )
 
+        from rmcompanion.editor.notebook_editor import NotebookEditor
+        from rmcompanion.intelligence.meetings import MeetingService
+        from rmcompanion.tasks.sync_service import TaskSyncService
+
+        tasks = TaskSyncService(db, NotebookEditor(db, blob_store), engine)
+        engine.on_sync_complete = MeetingService(tasks).pick_up_pending
         try:
             res = await engine.sync_once()
             print(f"Sync result: {res}")
@@ -92,7 +104,10 @@ def cmd_mcp(args: argparse.Namespace) -> None:
             settings=settings,
             exporter=exporter,
         )
-        task_extractor = TaskExtractor(db=db, blob_store=blob_store, exporter=exporter)
+        converter = HandwritingConverter(db, blob_store, client, exporter, demo_mode_fn=lambda: sync_engine.demo_mode)
+        task_extractor = TaskExtractor(
+            db, blob_store, exporter, vision_provider=get_vision_provider(db, settings), handwriting_converter=converter
+        )
         notebook_editor = NotebookEditor(db=db, blob_store=blob_store, task_extractor=task_extractor)
         task_sync_service = TaskSyncService(
             db=db,
@@ -111,6 +126,7 @@ def cmd_mcp(args: argparse.Namespace) -> None:
             task_extractor=task_extractor,
             notebook_editor=notebook_editor,
             task_sync_service=task_sync_service,
+            handwriting_converter=converter,
             settings=settings,
         )
         try:

@@ -289,3 +289,35 @@ def test_tall_scrolled_notebook_page_expands_svg_height():
     m_thumb = re.search(r'viewBox="(-?\d+) 0 (\d+) (\d+)"', svg_thumb)
     assert m_thumb is not None
     assert int(m_thumb.group(3)) == 2160
+
+
+@pytest.mark.parametrize("version", [3, 5])
+def test_legacy_notebook_layers(version):
+    from rmcompanion.render.legacy import legacy_lines
+
+    # Synthetic two-layer files following the Mac parser's v3/v5 record layouts.
+    data = (SAMPLE_DIR / f"legacy_v{version}.rm").read_bytes()
+    lines = list(legacy_lines(data))
+    assert [(s.tool.value, s.color.value, s.thickness_scale) for s in lines] == [(2, 0, 1.5), (4, 7, 1.5)]
+    assert [p.pressure for p in lines[0].points] == [0, 1]
+    svg = render_rm_to_svg(data)
+    assert 'viewBox="-702 0 1404 1872"' in svg
+    assert "translate(-702 0)" in svg
+    assert "1300.0,20.0 1320.0,400.0" in svg
+    assert svg.count("<polyline") == 2
+    assert render_rm_to_svg(data, dark_mode=True) != svg
+    with pymupdf.open(stream=svg.encode(), filetype="svg") as doc:
+        assert len(doc[0].get_drawings()) >= 3
+    with pytest.raises(ValueError):
+        render_rm_to_svg(data[:-1])
+    with pytest.raises(ValueError):
+        render_rm_to_svg(data[:43] + struct.pack("<I", 65))
+
+
+def test_notebook_height_in_thirds():
+    from rmcompanion.render.notebook import extended_height
+
+    assert extended_height(1872, 1500) == extended_height(1872, 1752) == 1872
+    assert extended_height(1872, 1753) == extended_height(1872, 2172) == 2496
+    assert extended_height(1872, 5000) == 5616
+    assert extended_height(2160, 2161) == 2880
