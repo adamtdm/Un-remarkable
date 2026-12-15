@@ -1191,10 +1191,13 @@ class TaskSyncService:
                         completed_ids.append(tid)
                         changed_any = True
                         await self.propagate_task_status(tid, "completed")
-                elif norm not in known_norms and not printed:
-                    if await self._create_task_from_generated_notebook(text, list_cfg):
-                        known_norms.add(norm)
-                        changed_any = True
+                elif (
+                    norm not in known_norms
+                    and not printed
+                    and await self._create_task_from_generated_notebook(text, list_cfg)
+                ):
+                    known_norms.add(norm)
+                    changed_any = True
 
             if has_handwriting_strokes(rm_bytes) and self.task_extractor and self.task_extractor.vision_provider:
                 page_ids = set(snapshot.get("ids", [])) if snapshot else set(by_id)
