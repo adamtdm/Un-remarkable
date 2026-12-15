@@ -1,0 +1,31 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      # Same LibreOffice + fonts as the Docker image, so the Office conversion tests run for real.
+      - name: Install LibreOffice
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libreoffice-writer-nogui libreoffice-impress-nogui \
+            libreoffice-calc-nogui fonts-liberation fonts-crosextra-carlito fonts-crosextra-caladea
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests
+      - run: pytest -q

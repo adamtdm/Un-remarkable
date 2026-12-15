@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -17,11 +18,14 @@ from rmcompanion.converter import office
 from rmcompanion.converter.engine import ConverterEngine
 from rmcompanion.web.app import create_app
 
-needs_soffice = pytest.mark.skipif(not office.office_available(), reason="LibreOffice not installed")
+# CI installs LibreOffice, so there a missing install fails these tests instead of skipping them.
+needs_soffice = pytest.mark.skipif(
+    not office.office_available() and not os.environ.get("CI"), reason="LibreOffice not installed"
+)
 
 
-def make_docx(text: str) -> bytes:
-    """Smallest valid .docx: one paragraph of text."""
+def make_docx(text: str, body_xml: str = "") -> bytes:
+    """Smallest valid .docx: one paragraph of text, plus optional extra WordprocessingML body XML."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr(
@@ -41,7 +45,7 @@ def make_docx(text: str) -> bytes:
         z.writestr(
             "word/document.xml",
             '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-            f"<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>",
+            f"<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p>{body_xml}</w:body></w:document>",
         )
     return buf.getvalue()
 
@@ -58,6 +62,28 @@ def test_docx_converts_to_searchable_text_pdf(tmp_path):
     assert pdf.startswith(b"%PDF")
     # Kept as real text, not rasterised into images.
     assert "Quarterly planning notes" in pdf_text(pdf)
+
+
+@needs_soffice
+def test_docx_heading_and_table_text_survive_conversion():
+    def cell(t: str) -> str:
+        return f"<w:tc><w:p><w:r><w:t>{t}</w:t></w:r></w:p></w:tc>"
+
+    heading = '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:b/><w:t>Project Status</w:t></w:r></w:p>'
+    table = (
+        "<w:tbl><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"3000\"/></w:tblGrid>"
+        f"<w:tr>{cell('Owner')}{cell('Due')}</w:tr><w:tr>{cell('Adam')}{cell('Friday')}</w:tr></w:tbl>"
+    )
+    pdf = office.office_to_pdf(make_docx("Intro paragraph", heading + table), "docx")
+    text = pdf_text(pdf)
+    for expected in ("Intro paragraph", "Project Status", "Owner", "Due", "Adam", "Friday"):
+        assert expected in text
+
+
+@needs_soffice
+def test_rtf_converts():
+    pdf = office.office_to_pdf(rb"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}\f0 Rich text letter\par}", "RTF")
+    assert "Rich text letter" in pdf_text(pdf)
 
 
 def test_office_errors_are_clear(monkeypatch):
