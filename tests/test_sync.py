@@ -330,3 +330,53 @@ async def test_move_remote_documents_single_root_commit(tmp_path, mock_cloud):
         assert meta["parent"] == "folder-dest"
 
     await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_commit_root_retries_once_on_412_conflict(tmp_path, mock_cloud):
+    """A single 412 generation conflict re-reads root and retries once; a second 412 stops."""
+    settings = Settings(data_dir=tmp_path)
+    db = Database(settings=settings)
+    blob_store = BlobStore(settings=settings)
+    auth = AuthManager(settings=settings)
+    auth.tokens = AuthTokens(device_token="dev", user_token="user")
+
+    http_client = httpx.AsyncClient(transport=mock_cloud)
+    client = RMCloudClient(auth=auth, settings=settings, http_client=http_client)
+    engine = SyncEngine(client=client, db=db, blob_store=blob_store, auth=auth, settings=settings)
+
+    # Simulate a concurrent tablet root update landing right before our first PUT /sync/v3/root.
+    concurrent_entry = Entry(hash="concurrent-doc-hash", type="80000000", doc_id="tablet-doc", subfiles=1, size=10)
+    orig_handle = mock_cloud.handle_async_request
+    remaining_412s = 1
+    root_put_attempts = 0
+
+    async def conflict_once(request: httpx.Request) -> httpx.Response:
+        nonlocal remaining_412s, root_put_attempts
+        if request.method == "PUT" and "/sync/v3/root" in str(request.url):
+            root_put_attempts += 1
+            if remaining_412s > 0:
+                remaining_412s -= 1
+                entries, _, _ = await client.get_root_index(mock_cloud.root_hash)
+                new_root = format_index([*entries, concurrent_entry], schema="4").encode("utf-8")
+                mock_cloud.root_hash = mock_cloud.put_blob(new_root)
+                mock_cloud.generation += 1
+                return httpx.Response(412, text="generation mismatch")
+        return await orig_handle(request)
+
+    mock_cloud.handle_async_request = conflict_once
+    assert await engine.create_remote_folder("folder-retry", "Retry Folder") is True
+    assert root_put_attempts == 2
+
+    # Both the concurrent tablet entry and the newly created folder exist in the committed root.
+    entries, _, _ = await client.get_root_index(mock_cloud.root_hash)
+    doc_ids = {e.doc_id for e in entries}
+    assert {"test-doc-uuid", "tablet-doc", "folder-retry"}.issubset(doc_ids)
+
+    # Two consecutive 412s must stop after 1 retry (2 attempts total) and return False.
+    remaining_412s = 5
+    root_put_attempts = 0
+    assert await engine.create_remote_folder("folder-fail", "Fail Folder") is False
+    assert root_put_attempts == 2
+
+    await http_client.aclose()

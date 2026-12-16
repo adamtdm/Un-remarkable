@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from rmcompanion.cloud.auth import AuthManager
-from rmcompanion.cloud.client import RMCloudClient
+from rmcompanion.cloud.client import RMCloudClient, RMCloudError
 from rmcompanion.cloud.index import (
     Entry,
     compute_doc_index_hash,
@@ -448,6 +448,44 @@ class SyncEngine:
             logger.error("Failed to push document %s to reMarkable Cloud: %s", filename, e)
             return {"status": "error", "error": str(e)}
 
+    async def _commit_root(
+        self,
+        mutate: Callable[[list[Entry]], list[Entry] | None],
+        *,
+        initial: tuple[list[Entry], int, str] | None = None,
+    ) -> bool:
+        """Read root index, apply ``mutate(entries)``, upload, and commit; retry once on 412 conflict."""
+        current = initial
+        for attempt in range(2):
+            if current is None:
+                root_hash, gen, schema = await self.client.get_root()
+                entries, _, _ = await self.client.get_root_index(root_hash)
+            else:
+                entries, gen, schema = current
+                current = None
+
+            new_entries = mutate(entries)
+            if new_entries is None:
+                return False
+
+            new_root_bytes = format_index(new_entries, schema=schema, doc_id=".").encode("utf-8")
+            new_root_hash = compute_root_hash(new_root_bytes)
+            await self.client.put_blob(
+                new_root_hash,
+                new_root_bytes,
+                "root.docSchema",
+                content_type="text/plain; charset=UTF-8",
+            )
+            try:
+                await self.client.update_root(new_root_hash, gen, broadcast=True)
+                return True
+            except RMCloudError as exc:
+                if exc.status_code == 412 and attempt == 0:
+                    logger.info("Root generation %d conflicted (412); re-reading root and retrying once", gen)
+                    continue
+                raise
+        return False
+
     async def create_remote_folder(self, folder_id: str, name: str, parent_id: str = "") -> bool:
         """Create a collection folder on reMarkable Cloud and broadcast update."""
         if self.demo_mode or not self.auth.tokens.is_authenticated:
@@ -492,8 +530,6 @@ class SyncEngine:
                 )
 
                 # 3. Add to cloud root index and broadcast
-                root_hash, gen, schema = await self.client.get_root()
-                entries, _, _ = await self.client.get_root_index(root_hash)
                 folder_entry = Entry(
                     hash=folder_doc_hash,
                     type="0",
@@ -501,18 +537,7 @@ class SyncEngine:
                     subfiles=1,
                     size=len(meta_bytes),
                 )
-                entries.append(folder_entry)
-
-                new_root_bytes = format_index(entries, schema=schema, doc_id=".").encode("utf-8")
-                new_root_hash = compute_root_hash(new_root_bytes)
-                await self.client.put_blob(
-                    new_root_hash,
-                    new_root_bytes,
-                    "root.docSchema",
-                    content_type="text/plain; charset=UTF-8",
-                )
-
-                await self.client.update_root(new_root_hash, gen, broadcast=True)
+                await self._commit_root(lambda entries: [*entries, folder_entry])
                 # Don't record new_root_hash as synced: the next sync pulls it back so any
                 # concurrent tablet edits included in that root are never skipped.
                 self.trigger()
@@ -633,20 +658,16 @@ class SyncEngine:
                 if not updated_entries_by_id:
                     return {"moved": moved_ids, "unchanged": unchanged_ids, "skipped": skipped_ids, "failed": failed_ids}
 
-                updated_root_entries = [
-                    updated_entries_by_id.get(e.doc_id, e)
-                    for e in entries
-                ]
-                new_root_bytes = format_index(updated_root_entries, schema=schema, doc_id=".").encode("utf-8")
-                new_root_hash = compute_root_hash(new_root_bytes)
-                await self.client.put_blob(
-                    new_root_hash,
-                    new_root_bytes,
-                    "root.docSchema",
-                    content_type="text/plain; charset=UTF-8",
-                )
+                base = {e.doc_id: e.hash for e in entries}
 
-                await self.client.update_root(new_root_hash, gen, broadcast=True)
+                def _replace(cur: list[Entry]) -> list[Entry] | None:
+                    # A conflict retry must not overwrite a document the tablet changed meanwhile.
+                    if any(base.get(e.doc_id) != e.hash for e in cur if e.doc_id in updated_entries_by_id):
+                        return None
+                    return [updated_entries_by_id.get(e.doc_id, e) for e in cur]
+
+                if not await self._commit_root(_replace, initial=(entries, gen, schema)):
+                    raise RMCloudError("Documents changed on the tablet during the update; try again")
                 self.trigger()
                 logger.info("Updated metadata for %d document(s) on reMarkable Cloud in one root commit", len(moved_ids))
                 return {"moved": moved_ids, "unchanged": unchanged_ids, "skipped": skipped_ids, "failed": failed_ids}
@@ -668,25 +689,19 @@ class SyncEngine:
 
         async with self._sync_lock:
             try:
-                root_hash, gen, schema = await self.client.get_root()
-                entries, _, _ = await self.client.get_root_index(root_hash)
+                deleted_count = 0
 
-                filtered = [e for e in entries if e.doc_id not in target_ids]
-                if len(filtered) == len(entries):
+                def _mutate(entries: list[Entry]) -> list[Entry] | None:
+                    nonlocal deleted_count
+                    filtered = [e for e in entries if e.doc_id not in target_ids]
+                    deleted_count = len(entries) - len(filtered)
+                    return filtered if deleted_count else None
+
+                if not await self._commit_root(_mutate):
                     return True
 
-                new_root_bytes = format_index(filtered, schema=schema, doc_id=".").encode("utf-8")
-                new_root_hash = compute_root_hash(new_root_bytes)
-                await self.client.put_blob(
-                    new_root_hash,
-                    new_root_bytes,
-                    "root.docSchema",
-                    content_type="text/plain; charset=UTF-8",
-                )
-
-                await self.client.update_root(new_root_hash, gen, broadcast=True)
                 self.trigger()
-                logger.info("Deleted %d document(s) from reMarkable Cloud", len(entries) - len(filtered))
+                logger.info("Deleted %d document(s) from reMarkable Cloud", deleted_count)
                 return True
             except Exception as e:
                 logger.warning("Failed to delete remote document(s) %s on cloud: %s", sorted(target_ids), e)
@@ -757,14 +772,6 @@ class SyncEngine:
                     new_doc_hash, doc_schema_bytes, f"{doc_id}.docSchema", content_type="text/plain; charset=UTF-8"
                 )
 
-                root_hash, gen, schema = await self.client.get_root()
-                entries, _, _ = await self.client.get_root_index(root_hash)
-                if known is not None:
-                    remote = next((e.hash for e in entries if e.doc_id == doc_id), None)
-                    if (remote or require_existing) and remote != new_doc_hash and remote not in known:
-                        logger.info("Pulling newer tablet edits before publishing notebook %s", doc_id)
-                        self.trigger()
-                        return False
                 doc_entry = Entry(
                     hash=new_doc_hash,
                     type="0",
@@ -772,13 +779,18 @@ class SyncEngine:
                     subfiles=len(file_entries),
                     size=sum(e.size for e in file_entries),
                 )
-                entries = [e for e in entries if e.doc_id != doc_id] + [doc_entry]
-                new_root_bytes = format_index(entries, schema=schema, doc_id=".").encode("utf-8")
-                new_root_hash = compute_root_hash(new_root_bytes)
-                await self.client.put_blob(
-                    new_root_hash, new_root_bytes, "root.docSchema", content_type="text/plain; charset=UTF-8"
-                )
-                await self.client.update_root(new_root_hash, gen, broadcast=True)
+
+                def _mutate(entries: list[Entry]) -> list[Entry] | None:
+                    if known is not None:
+                        remote = next((e.hash for e in entries if e.doc_id == doc_id), None)
+                        if (remote or require_existing) and remote != new_doc_hash and remote not in known:
+                            logger.info("Pulling newer tablet edits before publishing notebook %s", doc_id)
+                            self.trigger()
+                            return None
+                    return [e for e in entries if e.doc_id != doc_id] + [doc_entry]
+
+                if not await self._commit_root(_mutate):
+                    return False
                 if known is not None and not require_existing:
                     self.db.set_state(f"task_published_hash:{doc_id}", new_doc_hash)
                 # Not recording the new root as synced: the next sync pulls it back, so the local
@@ -892,21 +904,24 @@ class SyncEngine:
 
                 # 4. Update root index
                 total_doc_size = sum(e.size for e in updated_doc_entries)
-                updated_root_entries = [
-                    Entry(hash=new_doc_hash, type=e.type, doc_id=e.doc_id, subfiles=len(updated_doc_entries), size=total_doc_size)
-                    if e.doc_id == doc_id else e
-                    for e in entries
-                ]
-                new_root_bytes = format_index(updated_root_entries, schema=schema, doc_id=".").encode("utf-8")
-                new_root_hash = compute_root_hash(new_root_bytes)
-                await self.client.put_blob(
-                    new_root_hash,
-                    new_root_bytes,
-                    "root.docSchema",
-                    content_type="text/plain; charset=UTF-8",
+                updated_doc_entry = Entry(
+                    hash=new_doc_hash,
+                    type=doc_entry.type,
+                    doc_id=doc_entry.doc_id,
+                    subfiles=len(updated_doc_entries),
+                    size=total_doc_size,
                 )
+                base_hash = doc_entry.hash
 
-                await self.client.update_root(new_root_hash, gen, broadcast=True)
+                def _replace(cur: list[Entry]) -> list[Entry] | None:
+                    # A conflict retry must not overwrite tablet edits to this document.
+                    if any(e.doc_id == doc_id and e.hash != base_hash for e in cur):
+                        return None
+                    return [updated_doc_entry if e.doc_id == doc_id else e for e in cur]
+
+                if not await self._commit_root(_replace, initial=(entries, gen, schema)):
+                    logger.info("Skipped position update for %s: the tablet changed it meanwhile", doc_id)
+                    return False
                 self.trigger()
                 logger.info("Updated reading position for doc %s to page %d on reMarkable Cloud", doc_id, page_idx)
                 return True

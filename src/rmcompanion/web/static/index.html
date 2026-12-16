@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="apple-touch-icon" href="/icon.svg?v=news2-20261103d">
   <link rel="icon" type="image/svg+xml" href="/icon.svg?v=news2-20261103d">
-  <link rel="stylesheet" href="/style.css?v=20261212-office">
+  <link rel="stylesheet" href="/style.css?v=20261216-mobile">
   <script>
     if (/^\/tasks\/?$/.test(location.pathname)) document.documentElement.dataset.view = "tasks";
     // Apply saved Theme, Experimental Mac UI (Column Rules), and Accent Colour immediately before first paint to prevent flicker
@@ -278,7 +278,7 @@
                   <circle cx="12" cy="19" r="1.5"></circle>
                 </svg>
               </button>
-              <div id="folder-options-menu" class="dropdown-menu" style="display: none; min-width: 220px; left: 0;">
+              <div id="folder-options-menu" class="dropdown-menu" style="display: none;">
                 <button id="menu-folder-exclude" class="menu-item">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line></svg>
                   <span id="folder-exclude-label">Exclude from Search</span>
@@ -485,7 +485,7 @@
               <circle cx="12" cy="19" r="1.5"></circle>
             </svg>
           </button>
-          <div id="reader-more-menu-desktop" class="dropdown-menu" style="display: none; right: 0; min-width: 220px;">
+          <div id="reader-more-menu-desktop" class="dropdown-menu" style="display: none;">
 <form class="file-reading-form" aria-label="Reading mode for this file">
 <label for="file-reading-desktop">Reading mode for this file</label>
 <select id="file-reading-desktop" name="page_turn_mode" class="file-reading-mode modal-input">
@@ -2677,6 +2677,6 @@
   <!-- Toast Notification Container -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="/app.js?v=20261212-office"></script>
+  <script src="/app.js?v=20261216-mobile"></script>
 </body>
 </html>

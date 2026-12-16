@@ -11,6 +11,8 @@ from urllib.parse import urljoin
 
 import httpx
 
+from rmcompanion.delivery.rss_directory import safe_get
+
 logger = logging.getLogger(__name__)
 
 USER_AGENT = (
@@ -191,7 +193,7 @@ async def extract_article_content(
     if url and url.startswith(("http://", "https://")):
         try:
             headers = {"User-Agent": USER_AGENT}
-            resp = await client.get(url, headers=headers, timeout=6.5, follow_redirects=True)
+            resp, _ = await safe_get(client, url, headers=headers, timeout=6.5, follow_redirects=False)
             if resp.status_code == 200:
                 parser = ArticleHTMLParser()
                 parser.feed(resp.text)

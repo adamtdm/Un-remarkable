@@ -21,7 +21,14 @@ class SessionLoginRequest(BaseModel):
 
 
 def _token(db: Database) -> str:
-    return db.settings.api_token.strip() or db.get_state("api_token").strip()
+    env_token = db.settings.api_token.strip()
+    if env_token:
+        return env_token
+    cached: str | None = getattr(db, "_cached_api_token", None)
+    if cached is None:
+        cached = db.get_state("api_token").strip()
+        db._cached_api_token = cached
+    return cached
 
 
 def _session_value(token: str) -> str:
@@ -103,6 +110,7 @@ def get_auth_router(db: Database) -> APIRouter:
             raise HTTPException(status_code=409, detail="API token is managed by RMC_API_TOKEN")
         token = secrets.token_urlsafe(32) if request.method == "POST" else ""
         db.set_state("api_token", token)
+        db._cached_api_token = token
         _set_session(request, response, token)
         result = {"ok": True, **security_settings()}
         if token:

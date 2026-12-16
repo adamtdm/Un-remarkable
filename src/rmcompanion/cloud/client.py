@@ -43,10 +43,6 @@ class RMCloudError(Exception):
         self.status_code = status_code
 
 
-class RMCloudAuthError(RMCloudError):
-    """Authentication or token rejection error."""
-
-
 class RMCloudClient:
     """Async client interacting with reMarkable sync endpoints."""
 
@@ -225,7 +221,10 @@ class RMCloudClient:
         }
         resp = await self._request("PUT", url, headers=headers, json=payload)
         if resp.status_code != 200:
-            raise RMCloudError(f"Failed to update root index ({resp.status_code}): {resp.text}")
+            raise RMCloudError(
+                f"Failed to update root index ({resp.status_code}): {resp.text}",
+                status_code=resp.status_code,
+            )
 
         data = resp.json()
         return int(data.get("generation", generation + 1))

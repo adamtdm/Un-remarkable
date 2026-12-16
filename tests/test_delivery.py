@@ -398,3 +398,66 @@ async def test_broadsheet_embeds_custom_fonts_and_handles_no_image_fallback():
         assert "Newsreader" in front_fonts
         assert "CHRONICLE" in doc[0].get_text()
         assert "Typographic Fallback Lead Story" in doc[1].get_text()
+
+
+@pytest.mark.asyncio
+async def test_newspaper_ssrf_blocks_private_feed_article_and_image_urls():
+    """Newspaper delivery must never fetch private/loopback feed, article, or image URLs or unsafe redirects."""
+    import httpx
+
+    fetched_urls: list[str] = []
+
+    async def fake_get(self, url, **kwargs):
+        fetched_urls.append(str(url))
+        if str(url) == "https://public.example.com/article":
+            return httpx.Response(302, headers={"location": "http://127.0.0.1/secret"})
+        return httpx.Response(200, text="unexpected")
+
+    def fake_stream(self, method, url, **kwargs):
+        fetched_urls.append(str(url))
+
+        class _RedirectResp:
+            status_code = 302
+
+            def __init__(self) -> None:
+                self.headers = {"location": "http://192.168.1.10/internal.png"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        return _RedirectResp()
+
+    with (
+        patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+        patch.object(httpx.AsyncClient, "get", new=fake_get),
+        patch.object(httpx.AsyncClient, "stream", new=fake_stream),
+    ):
+        # 1. Private feed URL is rejected before any HTTP request
+        items = await DailyNewspaperGenerator._fetch_all_feeds(["http://192.168.1.10/rss", "http://127.0.0.1/feed"])
+        assert items == []
+        assert fetched_urls == []
+
+        # 2. Private article URLs are not fetched; public -> private redirect is blocked before hitting loopback
+        articles = await DailyNewspaperGenerator._fetch_full_articles([
+            {"title": "Private", "summary": "Short", "link": "http://192.168.1.10/x"},
+            {"title": "Loopback", "summary": "Short", "link": "http://127.0.0.1/"},
+            {"title": "Redirect", "summary": "Short", "link": "https://public.example.com/article"},
+        ])
+        assert fetched_urls == ["https://public.example.com/article"]
+        assert articles == []
+
+        # 3. Private image URLs are not fetched; public -> private redirect is blocked before hitting private IP
+        fetched_urls.clear()
+        article_with_imgs = {
+            "images": [
+                "http://192.168.1.10/x.png",
+                "http://127.0.0.1/y.jpg",
+                "https://public.example.com/img.png",
+            ],
+        }
+        await DailyNewspaperGenerator._fetch_images([article_with_imgs])
+        assert fetched_urls == ["https://public.example.com/img.png"]
+        assert "image_data" not in article_with_imgs

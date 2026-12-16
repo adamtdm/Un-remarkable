@@ -76,6 +76,14 @@ DEVICE_SPECS: dict[str, dict[str, Any]] = {
     "rm1": {"name": "reMarkable 1 (1872×1404, Monochrome Canvas)", "max_w": 1404, "max_h": 1872, "grayscale": True},
 }
 
+
+def _is_text_epub(doc: pymupdf.Document) -> bool:
+    """True for reflowable prose EPUBs; False for fixed-layout ones made of page images."""
+    n = len(doc)
+    sample = [doc[i] for i in range(0, n, max(1, n // 20))]
+    return sum(len(p.get_text().strip()) >= 200 for p in sample) * 2 >= len(sample)
+
+
 QUALITY_PROFILES: dict[int, QualityProfile] = {
     1: QualityProfile(
         stop=1,
@@ -233,6 +241,20 @@ class ConverterEngine:
                 in_doc_ctx = pymupdf.open(stream=source, filetype=filetype)
 
             with in_doc_ctx as in_doc:
+                if filetype == "epub" and _is_text_epub(in_doc):
+                    # Text EPUBs stay text: rasterising a novel inflates it ~80x and blurs it.
+                    if progress_cb:
+                        progress_cb(0, 1, "Laying out text for the tablet")
+                    dev = DEVICE_SPECS.get(device, DEVICE_SPECS["paper_pro"])
+                    in_doc.layout(width=420, height=420 * dev["max_h"] / dev["max_w"], fontsize=11)
+                    pdf_bytes = in_doc.convert_to_pdf()
+                    out_pdf.close()
+                    if progress_cb:
+                        progress_cb(1, 1, "Converted")
+                    if out_path:
+                        out_path.write_bytes(pdf_bytes)
+                        return b""
+                    return pdf_bytes
                 total = len(in_doc)
                 for idx, page in enumerate(in_doc):
                     if progress_cb:

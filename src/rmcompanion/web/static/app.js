@@ -1005,6 +1005,7 @@ function renderSyncProgress(sync) {
 
 // --- Status & Polling ---
 let pollTimer = null;
+let lastSeenRootHash = "";
 
 async function fetchStatus() {
   try {
@@ -1058,6 +1059,12 @@ async function fetchStatus() {
     }
 
     renderSyncProgress(sync);
+
+    // Background syncs (tablet edits, scheduled pulls) change the cloud root: reload the open folder.
+    if (sync.status !== "syncing" && sync.last_root_hash) {
+      if (lastSeenRootHash && sync.last_root_hash !== lastSeenRootHash) fetchDocuments();
+      lastSeenRootHash = sync.last_root_hash;
+    }
 
     // Dynamic poll interval: poll faster when active
     const nextInterval = sync.status === "syncing" ? 1500 : 7000;
@@ -1253,6 +1260,7 @@ if (el.btnFolderOptions) {
     e.stopPropagation();
     const isOpen = el.folderOptionsMenu.style.display === "flex" || el.folderOptionsMenu.style.display === "block";
     el.folderOptionsMenu.style.display = isOpen ? "none" : "flex";
+    if (!isOpen) positionDropdownInViewport(el.folderOptionsMenu);
   });
 }
 
@@ -1789,6 +1797,7 @@ function renderDocumentGrid(docs) {
         if (!isOpen) {
           menuDropdown.style.display = "block";
           element.classList.add("is-menu-open");
+          positionDropdownInViewport(menuDropdown);
         }
       }
     });
@@ -4249,6 +4258,7 @@ if (el.btnReaderMoreDesktop) {
     if (el.readerMoreMenuDesktop) {
       const isOpen = el.readerMoreMenuDesktop.style.display === "flex" || el.readerMoreMenuDesktop.style.display === "block";
       el.readerMoreMenuDesktop.style.display = isOpen ? "none" : "flex";
+      if (!isOpen) positionDropdownInViewport(el.readerMoreMenuDesktop);
     }
   });
 }
@@ -7825,12 +7835,97 @@ if (el.qcInput) {
   });
 }
 
+// --- Dropdown Viewport Clamping & Modal Scroll Lock ---
+function positionDropdownInViewport(menu, margin = 8) {
+  if (!menu) return;
+  menu.style.left = "";
+  menu.style.right = "";
+  menu.style.transformOrigin = "";
+
+  const parent = menu.offsetParent;
+  if (!parent) return;
+  const parentRect = parent.getBoundingClientRect();
+  const vw = document.documentElement.clientWidth || window.innerWidth;
+  const width = menu.offsetWidth;
+  const baseLeft = parentRect.left + parent.clientLeft;
+  const naturalLeft = baseLeft + menu.offsetLeft;
+  const naturalRight = naturalLeft + width;
+
+  if (naturalLeft >= margin && naturalRight <= vw - margin) return;
+
+  // Flip horizontal anchor to the side with room, then clamp if still outside viewport.
+  if (naturalLeft < margin) {
+    menu.style.left = "0px";
+    menu.style.right = "auto";
+    menu.style.transformOrigin = "top left";
+  } else {
+    menu.style.right = "0px";
+    menu.style.left = "auto";
+    menu.style.transformOrigin = "top right";
+  }
+
+  const flippedLeft = baseLeft + menu.offsetLeft;
+  const flippedRight = flippedLeft + width;
+  if (flippedLeft < margin || flippedRight > vw - margin) {
+    const clampedViewportLeft = Math.max(margin, Math.min(flippedLeft, vw - margin - width));
+    menu.style.left = `${clampedViewportLeft - baseLeft}px`;
+    menu.style.right = "auto";
+  }
+}
+
+let _lockedScrollY = null;
+function syncModalScrollLock() {
+  const hasOpenModal = Array.from(document.querySelectorAll(".modal-backdrop, .bottom-sheet-backdrop")).some(
+    (backdrop) => backdrop.style.display !== "none" && getComputedStyle(backdrop).display !== "none"
+  ) || Boolean(document.querySelector("dialog[open]"));
+
+  if (hasOpenModal) {
+    if (_lockedScrollY === null) {
+      _lockedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
+      document.body.style.top = _lockedScrollY ? `-${_lockedScrollY}px` : "0px";
+    }
+    document.documentElement.classList.add("modal-open");
+    document.body.classList.add("modal-open");
+  } else if (_lockedScrollY !== null || document.body.classList.contains("modal-open")) {
+    const restoreY = _lockedScrollY || 0;
+    _lockedScrollY = null;
+    document.documentElement.classList.remove("modal-open");
+    document.body.classList.remove("modal-open");
+    document.body.style.top = "";
+    if (restoreY) {
+      window.scrollTo(0, restoreY);
+    }
+  }
+}
+
+if (typeof MutationObserver !== "undefined" && typeof document !== "undefined") {
+  const _modalObserver = new MutationObserver(syncModalScrollLock);
+  document.querySelectorAll(".modal-backdrop, .bottom-sheet-backdrop, dialog").forEach((node) => {
+    _modalObserver.observe(node, { attributes: true, attributeFilter: ["style", "open", "class"] });
+  });
+  syncModalScrollLock();
+}
+
+window.addEventListener("resize", () => {
+  [el.newItemDropdown, el.folderOptionsMenu, el.readerMoreMenuDesktop].forEach((menu) => {
+    if (menu && menu.style.display && menu.style.display !== "none") {
+      positionDropdownInViewport(menu);
+    }
+  });
+  document.querySelectorAll(".card-menu-dropdown").forEach((menu) => {
+    if (menu.style.display && menu.style.display !== "none") {
+      positionDropdownInViewport(menu);
+    }
+  });
+});
+
 // --- Split Button for Creation ---
 if (el.btnNewDropdownToggle && el.newItemDropdown) {
   el.btnNewDropdownToggle.addEventListener("click", (e) => {
     e.stopPropagation();
     const isVisible = el.newItemDropdown.style.display === "flex";
     el.newItemDropdown.style.display = isVisible ? "none" : "flex";
+    if (!isVisible) positionDropdownInViewport(el.newItemDropdown);
   });
 }
 

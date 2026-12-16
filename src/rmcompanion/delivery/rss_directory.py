@@ -484,16 +484,17 @@ async def validate_public_http_url(raw_url: str) -> str:
     return url
 
 
-async def _safe_get(
+async def safe_get(
     client: httpx.AsyncClient,
     url: str,
     *,
     max_redirects: int = 5,
+    **get_kwargs: Any,
 ) -> tuple[httpx.Response, str]:
     """Perform an HTTP GET while validating the initial URL and every redirect target."""
     current = await validate_public_http_url(url)
     for _ in range(max_redirects + 1):
-        resp = await client.get(current)
+        resp = await client.get(current, **get_kwargs)
         if resp.status_code in (301, 302, 303, 307, 308):
             location = resp.headers.get("location")
             if not location:
@@ -518,7 +519,7 @@ async def validate_feed(feed_url: str) -> dict[str, Any]:
     try:
         headers = {"User-Agent": RSS_USER_AGENT}
         async with httpx.AsyncClient(timeout=7.0, headers=headers, follow_redirects=False) as client:
-            resp, final_url = await _safe_get(client, url)
+            resp, final_url = await safe_get(client, url)
             url = final_url
             if resp.status_code != 200:
                 return {
@@ -601,7 +602,7 @@ async def discover_feed_url(target: str) -> list[dict[str, Any]]:
     try:
         headers = {"User-Agent": RSS_USER_AGENT}
         async with httpx.AsyncClient(timeout=7.0, headers=headers, follow_redirects=False) as client:
-            resp, current_url = await _safe_get(client, url)
+            resp, current_url = await safe_get(client, url)
             if resp.status_code >= 400:
                 return []
 
@@ -655,7 +656,7 @@ async def discover_feed_url(target: str) -> list[dict[str, Any]]:
                     if test_url in seen_urls:
                         continue
                     try:
-                        probe, probe_url = await _safe_get(client, test_url)
+                        probe, probe_url = await safe_get(client, test_url)
                         if probe.status_code == 200:
                             p_type = probe.headers.get("content-type", "").lower()
                             p_start = probe.content[:1000].lower()

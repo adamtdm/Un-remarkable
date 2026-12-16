@@ -122,8 +122,3 @@ def get_settings() -> Settings:
     if _settings is None:
         _settings = Settings()
     return _settings
-
-
-def set_settings(settings: Settings) -> None:
-    global _settings
-    _settings = settings

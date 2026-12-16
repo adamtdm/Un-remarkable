@@ -103,6 +103,19 @@ html {
   width: 100%;
 }
 
+html.modal-open,
+body.modal-open {
+  overflow: hidden !important;
+  overscroll-behavior: none;
+}
+
+body.modal-open {
+  position: fixed;
+  left: 0;
+  right: 0;
+  width: 100%;
+}
+
 body {
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
@@ -618,6 +631,7 @@ main {
   justify-content: center;
   padding: 1rem;
   z-index: 100;
+  overscroll-behavior: contain;
   animation: backdropFadeIn 0.2s var(--ease-out-expo);
 }
 
@@ -627,6 +641,11 @@ main {
   border-radius: var(--radius-lg);
   width: 100%;
   max-width: 480px;
+  max-height: calc(100vh - 2rem);
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 1.5rem;
   box-shadow: 0 20px 45px rgba(0, 0, 0, 0.5);
   animation: modalZoomIn 0.22s var(--ease-out-expo);
@@ -1240,6 +1259,7 @@ main {
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
   z-index: 150;
   min-width: 205px;
+  max-width: calc(100vw - 16px);
   padding: 4px 0;
   transform-origin: top right;
   animation: menuScaleIn 0.16s var(--ease-out-expo);
@@ -2334,11 +2354,12 @@ main {
   }
 
   .modal {
-    width: 95%;
-    max-width: 95%;
+    width: 100%;
+    max-width: 100%;
     padding: 1.25rem;
-    margin: 1rem auto;
-    max-height: 90vh;
+    margin: 0;
+    max-height: calc(100vh - 2rem);
+    max-height: calc(100dvh - 2rem);
   }
 
   .tasks-toolbar {
@@ -2901,6 +2922,7 @@ main {
   top: calc(100% + 4px);
   right: 0;
   min-width: 190px;
+  max-width: calc(100vw - 16px);
   background: var(--bg-secondary);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-sm);
@@ -3087,6 +3109,7 @@ main {
 #folder-options-menu {
   position: absolute;
   top: calc(100% + 6px);
+  max-width: calc(100vw - 16px);
   background: var(--bg-primary);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
@@ -3098,6 +3121,17 @@ main {
   gap: 2px;
   transform-origin: top right;
   animation: menuScaleIn 0.16s var(--ease-out-expo);
+}
+
+#folder-options-menu {
+  left: 0;
+  min-width: 220px;
+  transform-origin: top left;
+}
+
+#reader-more-menu-desktop {
+  right: 0;
+  min-width: 220px;
 }
 
 /* --- Status Item in Menu --- */
@@ -3136,6 +3170,8 @@ main {
 .command-palette-card {
   width: 100%;
   max-width: 580px;
+  max-height: calc(100vh - 14vh);
+  max-height: calc(100dvh - 14vh);
   background: var(--bg-secondary);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
@@ -3175,6 +3211,7 @@ main {
 .command-palette-results {
   max-height: 380px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0.5rem;
 }
 

@@ -37,8 +37,10 @@ from rmcompanion.task_role import task_role_lock
 from rmcompanion.tasks.sync_service import TaskSyncService
 from rmcompanion.web.api import get_router
 from rmcompanion.web.auth import ApiTokenAuthMiddleware, get_auth_router
+from rmcompanion.web.delivery_routes import get_delivery_router
 from rmcompanion.web.handwriting_routes import get_handwriting_router
 from rmcompanion.web.library_routes import get_library_router
+from rmcompanion.web.task_routes import get_task_router
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +247,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(get_auth_router(security_db))
     app.include_router(get_library_router(sync_engine, notebook_editor))
     app.include_router(get_handwriting_router(handwriting_converter))
+    app.include_router(
+        get_task_router(
+            db=db,
+            sync_engine=sync_engine,
+            task_sync_service=task_sync_service,
+            task_extractor=task_extractor,
+        )
+    )
+    app.include_router(get_delivery_router(delivery_manager))
 
     # Mount MCP endpoint
     app.mount("/mcp", mcp_asgi)

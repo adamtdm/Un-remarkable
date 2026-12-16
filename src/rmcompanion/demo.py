@@ -240,7 +240,7 @@ def _build_book_pdf(
         pymupdf.Rect(85, 330, w - 85, 410),
         subtitle,
         fontsize=14,
-        fontname="tibo" if False else "tiit",
+        fontname="tiit",
         color=text_color,
         align=pymupdf.TEXT_ALIGN_CENTER,
     )

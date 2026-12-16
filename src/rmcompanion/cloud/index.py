@@ -27,10 +27,6 @@ class Entry:
         return f"{self.hash}{DELIMITER}{self.type}{DELIMITER}{self.doc_id}{DELIMITER}{self.subfiles}{DELIMITER}{self.size}"
 
     @property
-    def is_document(self) -> bool:
-        return self.type == DOC_TYPE or self.subfiles > 0
-
-    @property
     def is_file(self) -> bool:
         return self.type == FILE_TYPE and self.subfiles == 0
 

@@ -9,6 +9,7 @@ import io
 import logging
 import math
 import re
+import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,11 @@ import httpx
 import pymupdf
 
 from rmcompanion.delivery.article_extractor import extract_article_content
-from rmcompanion.delivery.rss_directory import POPULAR_FEEDS
+from rmcompanion.delivery.rss_directory import (
+    POPULAR_FEEDS,
+    safe_get,
+    validate_public_http_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -830,7 +835,7 @@ class DailyNewspaperGenerator:
             return []
         items_out: list[dict[str, Any]] = []
         try:
-            resp = await client.get(url)
+            resp, _ = await safe_get(client, url, follow_redirects=False)
             if resp.status_code == 200:
                 root = ET.fromstring(resp.content)
                 source_name = "News Dispatch"
@@ -892,7 +897,7 @@ class DailyNewspaperGenerator:
     async def _fetch_all_feeds(cls, feeds: list[str], articles_per_feed: int = 2) -> list[dict[str, Any]]:
         """Fetch items from multiple RSS/Atom feeds concurrently."""
         headers = {"User-Agent": "Un-remarkable/0.1.0 (reMarkable Companion RSS Reader)"}
-        async with httpx.AsyncClient(timeout=8.0, headers=headers, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=8.0, headers=headers, follow_redirects=False) as client:
             tasks = [cls._fetch_single_feed(client, f, limit=articles_per_feed) for f in feeds if f.strip()]
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -905,7 +910,7 @@ class DailyNewspaperGenerator:
     @classmethod
     async def _fetch_full_articles(cls, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Fetch full article content for all feed items in parallel."""
-        async with httpx.AsyncClient(timeout=7.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=7.0, follow_redirects=False) as client:
             tasks = [
                 extract_article_content(
                     client=client,
@@ -946,16 +951,31 @@ class DailyNewspaperGenerator:
             async with sem:
                 for url in article.get("images", [])[:4]:
                     try:
-                        async with client.stream("GET", url) as response:
-                            response.raise_for_status()
-                            ctype = (response.headers.get("content-type") or "").lower()
-                            if ctype and "image/" not in ctype and "octet-stream" not in ctype:
-                                continue
-                            data = bytearray()
-                            async for chunk in response.aiter_bytes():
-                                data.extend(chunk)
-                                if len(data) > 5_000_000:
-                                    raise ValueError("Image too large")
+                        current = await validate_public_http_url(url)
+                        data = bytearray()
+                        for _ in range(6):
+                            async with client.stream("GET", current, follow_redirects=False) as response:
+                                if response.status_code in (301, 302, 303, 307, 308):
+                                    location = response.headers.get("location")
+                                    if not location:
+                                        data.clear()
+                                        break
+                                    current = await validate_public_http_url(urllib.parse.urljoin(current, location))
+                                    continue
+                                response.raise_for_status()
+                                ctype = (response.headers.get("content-type") or "").lower()
+                                if ctype and "image/" not in ctype and "octet-stream" not in ctype:
+                                    data.clear()
+                                    break
+                                async for chunk in response.aiter_bytes():
+                                    data.extend(chunk)
+                                    if len(data) > 5_000_000:
+                                        raise ValueError("Image too large")
+                                break
+                        else:
+                            raise ValueError("Too many redirects")
+                        if not data:
+                            continue
                         pix = pymupdf.Pixmap(bytes(data))
                         if pix.width < 220 or pix.height < 120:
                             continue
@@ -964,7 +984,7 @@ class DailyNewspaperGenerator:
                     except Exception:
                         logger.debug("Skipping unavailable article image %s", url)
 
-        async with httpx.AsyncClient(timeout=6.0, headers=headers, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=6.0, headers=headers, follow_redirects=False) as client:
             await asyncio.gather(*(_load_one(client, a) for a in candidates), return_exceptions=True)
 
     @classmethod

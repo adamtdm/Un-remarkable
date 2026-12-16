@@ -163,3 +163,64 @@ def test_image_import(tmp_path):
         assert res.status_code == 200
         job = app.state.converter_engine.get_job(res.json()["job_id"])
         assert job["device"] == "rm1" and job["quality_stop"] == 2
+
+
+def _epub(chapter_bodies: list[str], images: dict[str, bytes] | None = None) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+            "</rootfiles></container>",
+        )
+        items = "".join(
+            f'<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>' for i in range(len(chapter_bodies))
+        )
+        items += "".join(f'<item id="i{n}" href="{n}" media-type="image/png"/>' for n in (images or {}))
+        refs = "".join(f'<itemref idref="c{i}"/>' for i in range(len(chapter_bodies)))
+        z.writestr(
+            "OEBPS/content.opf",
+            '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>T</dc:title>'
+            '<dc:identifier id="id">x</dc:identifier><dc:language>en</dc:language></metadata>'
+            f"<manifest>{items}</manifest><spine>{refs}</spine></package>",
+        )
+        for i, body in enumerate(chapter_bodies):
+            z.writestr(
+                f"OEBPS/c{i}.xhtml",
+                f'<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>c</title></head>'
+                f"<body>{body}</body></html>",
+            )
+        for name, data in (images or {}).items():
+            z.writestr(f"OEBPS/{name}", data)
+    return buf.getvalue()
+
+
+def test_text_epub_stays_text():
+    # A novel must keep every chapter as real text, not a few huge page images.
+    prose = "".join(f"<p>Paragraph {j}: the quick brown fox jumps over the lazy dog.</p>" for j in range(40))
+    epub = _epub([f"<h1>Chapter {i + 1}</h1>{prose}" for i in range(6)])
+    pdf = ConverterEngine().convert_sync(epub, "epub", quality_stop=3, device="rm2")
+    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+        text = "".join(p.get_text() for p in doc)
+        assert all(f"Chapter {i + 1}" in text for i in range(6))
+        assert not any(p.get_images() for p in doc)
+        assert abs(doc[0].rect.height / doc[0].rect.width - 1872 / 1404) < 0.01
+    assert len(pdf) < len(epub) * 20
+
+
+def test_image_epub_is_rasterised():
+    # Fixed-layout comics/scans are still converted page by page into images.
+    page = pymupdf.open()
+    page.new_page(width=600, height=800).draw_rect([50, 50, 550, 750], fill=(0.2, 0.2, 0.2))
+    png = page[0].get_pixmap().tobytes("png")
+    epub = _epub([f'<img src="p{i}.png"/>' for i in range(3)], {f"p{i}.png": png for i in range(3)})
+    pdf = ConverterEngine().convert_sync(epub, "epub", quality_stop=1, device="rm2")
+    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+        assert len(doc) >= 3
+        assert all(p.get_images() for p in doc)

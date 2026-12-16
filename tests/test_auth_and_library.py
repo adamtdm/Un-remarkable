@@ -208,6 +208,50 @@ def test_auth_token_generated_and_cleared_in_settings_db(tmp_path):
         assert other_client.get("/api/documents").status_code == 200
 
 
+def test_auth_token_is_cached_and_invalidated_immediately_on_change(tmp_path):
+    from unittest.mock import patch
+
+    settings = Settings(data_dir=tmp_path)
+    app = create_app(settings=settings)
+
+    orig_get_state = Database.get_state
+    api_token_reads = 0
+
+    def counting_get_state(self, key: str, default: str = "") -> str:
+        nonlocal api_token_reads
+        if key == "api_token":
+            api_token_reads += 1
+        return orig_get_state(self, key, default)
+
+    with patch.object(Database, "get_state", autospec=True, side_effect=counting_get_state), TestClient(app) as browser_client:
+        # First request warms the cache (1 SQLite read); repeated requests reuse the in-memory cache.
+        assert browser_client.get("/api/documents").status_code == 200
+        assert browser_client.get("/api/documents").status_code == 200
+        assert browser_client.get("/api/status").status_code == 200
+        assert api_token_reads == 1
+
+        # Generating a token updates the cache immediately without re-querying SQLite
+        first_token = browser_client.post("/api/settings/security/token").json()["token"]
+        assert api_token_reads == 1
+
+        api_client = TestClient(app)
+        assert api_client.get("/api/documents", headers={"Authorization": f"Bearer {first_token}"}).status_code == 200
+        assert api_token_reads == 1
+
+        # Rotating the token invalidates the old token immediately
+        second_token = browser_client.post("/api/settings/security/token").json()["token"]
+        assert second_token != first_token
+        assert api_client.get("/api/documents", headers={"Authorization": f"Bearer {first_token}"}).status_code == 401
+        assert api_client.get("/api/documents", headers={"Authorization": f"Bearer {second_token}"}).status_code == 200
+        assert api_token_reads == 1
+
+        # Env-var override takes effect immediately without SQLite reads
+        settings.api_token = "env-override-secret"
+        assert api_client.get("/api/documents", headers={"Authorization": f"Bearer {second_token}"}).status_code == 401
+        assert api_client.get("/api/documents", headers={"Authorization": "Bearer env-override-secret"}).status_code == 200
+        assert api_token_reads == 1
+
+
 # ---------------------------------------------------------------------------
 # Library routes: PATCH (rename / pin) and Trash + Restore
 # ---------------------------------------------------------------------------
